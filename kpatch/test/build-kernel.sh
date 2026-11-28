@@ -63,9 +63,13 @@ echo "[build-kernel/kpatch] $KMI: bounded build (jobs=$BUILD_JOBS memory=$BUILD_
 	# explicit LLVM tools instead of letting it fall back to a GNU cross
 	# compiler that is intentionally absent from the DDK image.
 	if [ "$KMI" = "upstream-4.9" ] || [ "$KMI" = "upstream-4.14" ]; then
+		LD_BIN="$CLANG_BIN/ld.lld"
+		# 4.9 links empty built-in objects without an input architecture for
+		# lld to infer.  Supply the emulation explicitly for those links.
+		[ "$KMI" != "upstream-4.9" ] || LD_BIN="$LD_BIN -m aarch64linux"
 		KMAKE=(make ARCH=arm64 \
 			CC="$CLANG_BIN/clang --target=aarch64-linux-gnu" \
-			LD="$CLANG_BIN/ld.lld" AR="$CLANG_BIN/llvm-ar" \
+			LD="$LD_BIN" AR="$CLANG_BIN/llvm-ar" \
 			NM="$CLANG_BIN/llvm-nm" OBJCOPY="$CLANG_BIN/llvm-objcopy" \
 			OBJDUMP="$CLANG_BIN/llvm-objdump" STRIP="$CLANG_BIN/llvm-strip")
 	else

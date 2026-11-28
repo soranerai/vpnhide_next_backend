@@ -527,7 +527,7 @@ static int replace_owned_ports(const struct vpnhide_owned_ports_update *update)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)
 		kvfree_rcu(old, rcu);
 #else
-		VPNHIDE_FREE_AFTER_RCU(old);
+		{ synchronize_rcu(); kvfree(old); }
 #endif
 	return 0;
 }
@@ -1541,7 +1541,7 @@ static int publish_policy_snapshot(struct vpnhide_policy_snapshot *snapshot,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 5, 0)
 		kvfree_rcu(old_owned, rcu);
 #else
-		VPNHIDE_FREE_AFTER_RCU(old_owned);
+		{ synchronize_rcu(); kvfree(old_owned); }
 #endif
 	}
 	if (old) {

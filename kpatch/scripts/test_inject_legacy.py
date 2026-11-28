@@ -166,11 +166,11 @@ class LegacyIpv6RouteInjectorTest(unittest.TestCase):
                 "\tint error;\n"
                 "\terror = netdev_get_name(net, ifr.ifr_name, ifr.ifr_ifindex);\n"
                 "\tif (error)\n\t\treturn error;",
-                "vpnhide_should_hide_ifname(ifr.ifr_name)",
+                "vpnhide_should_hide_ioctl_name(ifr.ifr_name)",
             ),
             (
                 "\treturn netdev_get_name(net, ifr->ifr_name, ifr->ifr_ifindex);",
-                "vpnhide_should_hide_ifname(ifr->ifr_name)",
+                "vpnhide_should_hide_ioctl_name(ifr->ifr_name)",
             ),
         )
         for dev_ifname_body, expected_hook in templates:

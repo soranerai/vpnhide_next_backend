@@ -35,7 +35,25 @@
 /* Netlink / routing                                                    */
 /* ------------------------------------------------------------------ */
 
+struct sk_buff *vpnhide_rewrite_getroute(struct sk_buff *skb, struct nlmsghdr *nlh);
+bool vpnhide_hidden_route_reply(struct sk_buff *skb);
+bool vpnhide_should_hide_ioctl_name(const char *name);
+bool vpnhide_should_hide_ioctl(const struct net_device *dev);
+bool vpnhide_should_hide_ifconf(const struct net_device *dev);
+bool vpnhide_should_hide_qdisc(const struct net_device *dev);
 bool vpnhide_should_hide_dev(const struct net_device *dev);
+bool vpnhide_should_hide_dev_hook(const struct net_device *dev, int hook);
+struct fib_rule;
+bool vpnhide_skip_fib_rule(struct sk_buff *skb, struct fib_rule *rule);
+#define VPNHIDE_HOOK_INET_FILL 4
+#define VPNHIDE_HOOK_INET6_FILL 3
+#define VPNHIDE_HOOK_FIB_ROUTE 5
+#define VPNHIDE_HOOK_IPV6_ROUTE 6
+#define VPNHIDE_HOOK_FIB_DUMP 7
+#define VPNHIDE_HOOK_RT6_FILL 9
+#define VPNHIDE_HOOK_DEV_SEQ 26
+#define VPNHIDE_HOOK_IF6_SEQ 27
+#define VPNHIDE_HOOK_FIB_TRIE 30
 bool vpnhide_should_hide_ifname(const char *ifname);
 bool is_target_uid_val(uid_t uid);
 bool is_target_uid(void);
@@ -44,6 +62,7 @@ bool is_target_uid(void);
 /* Socket                                                               */
 /* ------------------------------------------------------------------ */
 
+bool vpnhide_deny_bind_index(struct sock *sk, int ifindex);
 int  vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 				     VPNHIDE_SOCKPTR_T optval, unsigned int optlen);
 void vpnhide_getsockopt_post(struct socket *sock, int level, int optname,

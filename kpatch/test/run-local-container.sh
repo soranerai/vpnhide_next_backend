@@ -70,6 +70,14 @@ echo "[kpatch] Building static host binaries…"
     "$REPO/daemon/owned_ports.c" -o "$DAEMON_OUT"
 [ -f "$STRIP_BIN" ] && "$STRIP_BIN" "$DAEMON_OUT"
 
+COMPAT_CLANG=$(find "$NDK_HOME" -name "armv7a-linux-androideabi29-clang" | head -1)
+[ -n "$COMPAT_CLANG" ] || { echo "ERROR: NDK armv7 clang not found"; exit 1; }
+mkdir -p "$REPO/kmod/test/.cache"
+"$COMPAT_CLANG" -fno-emulated-tls -O2 -Wall -static \
+    "$REPO/kmod/test/ifconf_compat.c" -o "$REPO/kmod/test/.cache/ifconf-compat"
+"$COMPAT_CLANG" -fno-emulated-tls -O2 -Wall -static \
+    "$REPO/kpatch/test/socket_compat.c" -o "$REPO/kmod/test/.cache/socket-compat"
+
 # ---- container runtime detection --------------------------------------------
 DOCKER_CMD="podman"
 command -v podman >/dev/null 2>&1 || {

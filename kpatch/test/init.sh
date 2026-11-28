@@ -122,10 +122,27 @@ echo "REGISTERED=$REGISTERED"
 DAEMON_PID=$!
 sleep 1
 
+# A peer in a separate namespace gives the TCP test a real route through a
+# hidden interface, rather than the local route used for local addresses.
+if ip netns add vhpeer 2>/dev/null &&
+   ip link add vpntest type veth peer name vhpeer0 &&
+   ip link set vhpeer0 netns vhpeer &&
+   ip link set vpntest mtu 1200 up &&
+   ip addr add 10.77.0.1/24 dev vpntest &&
+   ip -n vhpeer link set lo up &&
+   ip -n vhpeer link set vhpeer0 up &&
+   ip -n vhpeer addr add 10.77.0.2/24 dev vhpeer0; then
+  ip netns exec vhpeer python3 -u -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("10.77.0.2",45678)); s.listen(8); exec("while True:\n c,a=s.accept()\n c.recv(1)\n c.close()")' >/tmp/vhpeer.log 2>&1 &
+  echo "TCP_MSS_FIXTURE=ready"
+else
+  echo "TCP_MSS_FIXTURE=unavailable"
+fi
+
+
 # --- fabricate VPN-like interface + routes + per-uid policy rule ------------
 ip_setup link add vpn0 type dummy 2>/dev/null
 ip_setup link set vpn0 up 2>/dev/null
-tc qdisc add dev vpn0 root pfifo_fast 2>/dev/null
+tc qdisc replace dev vpn0 root pfifo 2>/dev/null || echo "QDISC_FIXTURE=FAIL"
 ip_setup addr add 10.9.0.1/24 dev vpn0 2>/dev/null
 ip_setup route add 10.9.9.0/24 dev vpn0 2>/dev/null
 ip_setup -6 addr add fd00:9::1/64 dev vpn0 2>/dev/null
@@ -171,7 +188,11 @@ check proc_route_v4   "cat /proc/net/route"          "vpn0"   # fib_route_seq_sh
 check proc_route_v6   "cat /proc/net/ipv6_route"     "vpn0"   # ipv6_route_seq_show / ip6_fib
 check netlink_route4  "ip route show table all"      "vpn0"   # fib_dump_info
 check netlink_route6  "ip -6 route show table all"   "vpn0"   # rt6_fill_node
-check policy_rule     "ip rule show"                 "199"    # fib_nl_fill_rule (UID split-routing rule)
+if ip rule show | grep '199' | grep -q 'uidrange'; then
+    check policy_rule "ip rule show" "199" # UID split-routing rule
+else
+    echo "RESULT policy_rule=SKIP (kernel does not support UID ranges)"
+fi
 check getrule_iif     "ip rule show"                 "200"    # fib_nl_fill_rule (iifname=vpn0 hidden)
 check getrule_oif     "ip rule show"                 "201"    # fib_nl_fill_rule (oifname=vpn0 hidden)
 check proc_net_dev    "cat /proc/net/dev"            "vpn0"   # dev_seq_show  (kpatch gap fixed)
@@ -207,6 +228,38 @@ while read -r line; do
         "RESULT "*=FAIL*)  FAIL=$((FAIL + 1))  ;;
     esac
 done < /tmp/py_res.log
+
+if python3 /vector_tests.py --hook-masks; then
+    echo "RESULT hook_masks=PASS"
+    PASS=$((PASS + 1))
+else
+    echo "RESULT hook_masks=FAIL"
+    FAIL=$((FAIL + 1))
+fi
+
+if [ -x /ifconf-compat ]; then
+    if /ifconf-compat; then
+        echo "RESULT ifconf_compat=PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "RESULT ifconf_compat=FAIL"
+        FAIL=$((FAIL + 1))
+    fi
+else
+    echo "ifconf_compat=SKIP (32-bit fixture unavailable)"
+fi
+
+if [ -x /socket-compat ]; then
+    if /socket-compat; then
+        echo "RESULT socket_compat=PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "RESULT socket_compat=FAIL"
+        FAIL=$((FAIL + 1))
+    fi
+else
+    echo "socket_compat=SKIP (32-bit fixture unavailable)"
+fi
 
 # --- end-to-end allowlist check --------------------------------------------
 # testallow is selected and must retain visibility; testuser is unselected
@@ -253,9 +306,30 @@ while read -r line; do
         "RESULT "*=FAIL*) FAIL=$((FAIL + 1)) ;;
     esac
 done < /tmp/py_allowlist_res.log
+if [ -x /ifconf-compat ]; then
+    if /ifconf-compat; then
+        echo "RESULT ifconf_compat_allowlist=PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "RESULT ifconf_compat_allowlist=FAIL"
+        FAIL=$((FAIL + 1))
+    fi
+fi
 
 # Old 4.14/4.19/5.4 kernels can emit non-fatal mm accounting warnings while
 # tearing down short-lived test shells.  Count only fatal kernel diagnostics.
+if [ -x /socket-compat ]; then
+    if /socket-compat; then
+        echo "RESULT socket_compat_allowlist=PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "RESULT socket_compat_allowlist=FAIL"
+        FAIL=$((FAIL + 1))
+    fi
+else
+    echo "socket_compat_allowlist=SKIP (32-bit fixture unavailable)"
+fi
+
 PANIC=$(dmesg | grep -ci 'Unable to handle\|Internal error\|Oops\|Kernel panic')
 echo "=== DAEMON LOG ==="
 cat /tmp/daemon.log

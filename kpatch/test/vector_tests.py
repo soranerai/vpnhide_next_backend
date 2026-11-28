@@ -2,16 +2,30 @@
 import ctypes
 import errno
 import fcntl
+import ipaddress
+import json
+import mmap
+import tempfile
 import os
 import platform
 import socket
+import subprocess
 import struct
 import sys
 
 # ruff: noqa: E501
 
+IP_MTU_DISCOVER = 10
+IP_PMTUDISC_DONT = 0
+IP_PMTUDISC_DO = 2
+IPV6_MTU_DISCOVER = 23
+SOL_UDP = 17
+UDP_SEGMENT = 103
+TCP_INFO = 11
+
 SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
 SO_BINDTOIFINDEX = 62
+SIOCGIFCONF = 0x8912
 SIOCGIFFLAGS = 0x8913
 SIOCGIFADDR = 0x8915
 SIOCGIFDSTADDR = 0x8917
@@ -40,6 +54,76 @@ def safe_fork():
     sys.stdout.flush()
     sys.stderr.flush()
     return os.fork()
+
+
+def check_ifconf(fd, hidden):
+    class Ifconf(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_int), ("buf", ctypes.c_void_p)]
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    query = Ifconf(0, None)
+    if libc.ioctl(fd, SIOCGIFCONF, ctypes.byref(query)) != 0:
+        raise AssertionError(f"ifconf size query: errno={ctypes.get_errno()}")
+    capacity = 4096
+    buf = (ctypes.c_ubyte * capacity)(*([0xA5] * capacity))
+    output = Ifconf(capacity, ctypes.addressof(buf))
+    if libc.ioctl(fd, SIOCGIFCONF, ctypes.byref(output)) != 0:
+        raise AssertionError(f"ifconf list: errno={ctypes.get_errno()}")
+    raw = bytes(buf)
+    if output.length != query.length or output.length % 40:
+        raise AssertionError(f"ifconf count={query.length} list={output.length}")
+    names = [raw[i : i + 16].split(b"\0", 1)[0] for i in range(0, output.length, 40)]
+    if (b"vpn0" in names) == hidden or b"eth0" not in names:
+        raise AssertionError(f"ifconf hidden={hidden} names={names}")
+    if raw[output.length :] != bytes([0xA5]) * (capacity - output.length):
+        raise AssertionError("ifconf overwrote memory beyond returned entries")
+
+    # A short buffer must preserve its unused portion and bytes past capacity.
+    small = (ctypes.c_ubyte * 160)(*([0xA5] * 160))
+    limited = Ifconf(80, ctypes.addressof(small))
+    if libc.ioctl(fd, SIOCGIFCONF, ctypes.byref(limited)) != 0:
+        raise AssertionError(f"short ifconf: errno={ctypes.get_errno()}")
+    if limited.length < 0 or limited.length > 80 or bytes(small)[limited.length :] != bytes([0xA5]) * (160 - limited.length):
+        raise AssertionError(f"short ifconf modified tail: length={limited.length}")
+    # The kernel must report EFAULT for an inaccessible output buffer, without
+    # changing the caller's ifconf length or an adjacent sentinel mapping.
+    page = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(page))
+    libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    blocked = Ifconf(mmap.PAGESIZE, ptr)
+    if libc.mprotect(ptr, mmap.PAGESIZE, 0) != 0:
+        raise OSError(ctypes.get_errno(), "ifconf mprotect")
+    rc = libc.ioctl(fd, SIOCGIFCONF, ctypes.byref(blocked))
+    err = ctypes.get_errno()
+    if libc.mprotect(ptr, mmap.PAGESIZE, mmap.PROT_READ | mmap.PROT_WRITE) != 0:
+        raise OSError(ctypes.get_errno(), "ifconf mprotect restore")
+    page.close()
+    if rc != -1 or err != errno.EFAULT or blocked.length != mmap.PAGESIZE:
+        raise AssertionError(f"ifconf fault rc={rc} errno={err} length={blocked.length}")
+    empty = Ifconf(0, ctypes.addressof(buf))
+    if libc.ioctl(fd, SIOCGIFCONF, ctypes.byref(empty)) != 0 or empty.length != 0:
+        raise AssertionError(f"zero-capacity ifconf rc/length={empty.length}")
+    print(f"[ifconf] hidden={hidden} size={query.length} visible={names}; tails intact")
+
+
+
+def test_ifconf_consistency():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            check_ifconf(sock.fileno(), hidden=False)
+            pid = safe_fork()
+            if pid == 0:
+                try:
+                    os.setuid(115555)
+                    check_ifconf(sock.fileno(), hidden=True)
+                    sys.exit(0)
+                except Exception as e:
+                    print("FAIL: ifconf target:", e)
+                    sys.exit(1)
+            return os.waitpid(pid, 0)[1] == 0
+    except Exception as e:
+        print("FAIL: ifconf fixture:", e)
+        return False
 
 
 def test_dev_ioctl(vpn0_idx):
@@ -200,6 +284,89 @@ def test_setsockopt(vpn0_idx):
     return True
 
 
+def test_socket_option_roundtrip():
+    """Set values from read-only memory and compare the real socket state."""
+    pid = safe_fork()
+    if pid == 0:
+        try:
+            os.setuid(115555)
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mprotect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+            cases = [(socket.AF_INET, socket.IPPROTO_IP, IP_MTU_DISCOVER, 2),
+                     (socket.AF_INET6, socket.IPPROTO_IPV6, IPV6_MTU_DISCOVER, 2),
+                     (socket.AF_INET, socket.SOL_SOCKET, socket.SO_PRIORITY, 2),
+                     (socket.AF_INET, socket.SOL_SOCKET, getattr(socket, "SO_MARK", 36), 42)]
+            if tuple(int(x) for x in platform.release().split("-")[0].split(".")[:2]) >= (4, 18):
+                cases.append((socket.AF_INET, SOL_UDP, UDP_SEGMENT, 1200))
+            for family, level, option, value in cases:
+                sock = socket.socket(family, socket.SOCK_DGRAM)
+                page = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+                page.write(struct.pack("=i", value))
+                ptr = ctypes.addressof(ctypes.c_char.from_buffer(page))
+                if libc.mprotect(ptr, mmap.PAGESIZE, mmap.PROT_READ) != 0:
+                    raise OSError(ctypes.get_errno(), "mprotect")
+                rc = libc.setsockopt(sock.fileno(), level, option, ctypes.c_void_p(ptr), 4)
+                err = ctypes.get_errno()
+                if libc.mprotect(ptr, mmap.PAGESIZE, mmap.PROT_READ | mmap.PROT_WRITE) != 0:
+                    raise OSError(ctypes.get_errno(), "mprotect restore")
+                unchanged = page[:4] == struct.pack("=i", value)
+                page.close()
+                if not unchanged:
+                    raise AssertionError(f"set {level}/{option}: input buffer changed")
+                if rc != 0:
+                    if level == socket.SOL_SOCKET and option == getattr(socket, "SO_MARK", 36) and err in (errno.EPERM, errno.EACCES):
+                        sock.close()
+                        continue
+                    raise AssertionError(f"set {level}/{option}: rc={rc} errno={err}")
+                actual = sock.getsockopt(level, option)
+                if actual != value:
+                    raise AssertionError(f"get {level}/{option}: {actual} != {value}")
+                if level == socket.IPPROTO_IP and option == IP_MTU_DISCOVER:
+                    full = sock.getsockopt(level, option, 4)
+                    for length in (1, 2, 3):
+                        short = sock.getsockopt(level, option, length)
+                        if short != full[:len(short)]:
+                            raise AssertionError(f"short MTU_DISCOVER len={length}: {short!r} vs {full!r}")
+                sock.close()
+            sys.exit(0)
+        except Exception as e:
+            print("FAIL: socket option roundtrip:", e)
+            sys.exit(1)
+    return os.waitpid(pid, 0)[1] == 0
+
+
+def test_bind_cold_page():
+    """A page fault must not let the kernel consume an unchecked bind name."""
+    pid = safe_fork()
+    if pid == 0:
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mmap.restype = ctypes.c_void_p
+            libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_longlong)
+            libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+            with tempfile.TemporaryFile() as backing:
+                backing.write(b"vpn0\0" + b"\0" * (mmap.PAGESIZE - 5))
+                backing.flush()
+                os.setuid(115555)
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                ptr = libc.mmap(None, mmap.PAGESIZE, mmap.PROT_READ,
+                                mmap.MAP_PRIVATE, backing.fileno(), 0)
+                if ptr == ctypes.c_void_p(-1).value:
+                    raise OSError(ctypes.get_errno(), "mmap")
+                rc = libc.setsockopt(sock.fileno(), socket.SOL_SOCKET,
+                                     SO_BINDTODEVICE, ctypes.c_void_p(ptr), 5)
+                err = ctypes.get_errno()
+                libc.munmap(ptr, mmap.PAGESIZE)
+                if rc != -1 or err != errno.ENODEV:
+                    raise AssertionError(f"cold page bind rc={rc}, errno={err}")
+            sys.exit(0)
+        except Exception as e:
+            print("FAIL: bind cold page:", e)
+            sys.exit(1)
+    return os.waitpid(pid, 0)[1] == 0
+
+
 def test_getsockopt(vpn0_idx):
     print("\n--- getsockopt checks ---")
 
@@ -220,6 +387,14 @@ def test_getsockopt(vpn0_idx):
     if pid == 0:
         try:
             os.setuid(115555)
+            libc = ctypes.CDLL(None, use_errno=True)
+            raw = ctypes.create_string_buffer(b"X" * 32, 32)
+            raw_len = ctypes.c_uint(len(raw))
+            if libc.getsockopt(s_dev.fileno(), socket.SOL_SOCKET, SO_BINDTODEVICE,
+                               raw, ctypes.byref(raw_len)) != 0:
+                raise OSError(ctypes.get_errno(), "getsockopt SO_BINDTODEVICE")
+            if raw_len.value != 0 or raw.raw[:5] != b"\0" * 5:
+                raise AssertionError(f"bound interface bytes leaked: {raw.raw[:5]!r}")
             val = s_dev.getsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, 256)
             clean_val = val.strip(b"\x00")
             print(
@@ -249,6 +424,109 @@ def test_getsockopt(vpn0_idx):
             sys.exit(1)
     else:
         _, status = os.waitpid(pid, 0)
+        if status != 0:
+            return False
+    return True
+
+
+def test_getsockname_modern():
+    print("\n--- getsockname spoofing checks ---")
+
+    # Bind IPv4 UDP socket to 10.9.0.1
+    s_v4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s_v4.bind(("10.9.0.1", 0))
+        ip4_nt, port4_nt = s_v4.getsockname()
+        print(
+            f"[getsockname] Non-target getsockname IPv4: {ip4_nt}:{port4_nt} (expected: 10.9.0.1)"
+        )
+    except Exception as e:
+        print(f"FAIL: getsockname IPv4 bind: {e}")
+        return False
+
+    # Bind IPv6 UDP socket to fd00:9::1
+    s_v6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    try:
+        s_v6.bind(("fd00:9::1", 0))
+        ip6_nt, port6_nt, _, _ = s_v6.getsockname()
+        print(
+            f"[getsockname] Non-target getsockname IPv6: [{ip6_nt}]:{port6_nt} (expected: fd00:9::1)"
+        )
+    except Exception as e:
+        print(f"FAIL: getsockname IPv6 bind: {e}")
+        return False
+
+    try:
+        phys4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        phys4.bind(("10.0.2.15", 0))
+        phys6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        phys6.bind(("fd00:2::1", 0))
+        mapped = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        mapped.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        mapped.bind(("::ffff:10.9.0.1", 0))
+    except OSError as e:
+        print(f"FAIL: getsockname physical/mapped bind: {e}")
+        return False
+
+    # Drop privileges to target UID (115555)
+    pid = safe_fork()
+    if pid == 0:
+        try:
+            os.setuid(115555)
+            # IPv4 getsockname
+            ip4, port4 = s_v4.getsockname()
+            print(
+                f"[getsockname] Target getsockname IPv4: {ip4}:{port4} (expected: spoofed/shielded from 10.9.0.1)"
+            )
+            if ip4 == "10.9.0.1":
+                print(f"FAIL: getsockname IPv4 target: got unshielded VPN IP '{ip4}'")
+                sys.exit(1)
+
+            # IPv6 getsockname
+            ip6, port6, flow, scope = s_v6.getsockname()
+            print(
+                f"[getsockname] Target getsockname IPv6: [{ip6}]:{port6} (expected: spoofed/shielded from fd00:9::1)"
+            )
+            if ip6 == "fd00:9::1":
+                print(f"FAIL: getsockname IPv6 target: got unshielded VPN IP '{ip6}'")
+                sys.exit(1)
+
+            if phys4.getsockname()[0] != "10.0.2.15":
+                print(f"FAIL: physical IPv4 changed: {phys4.getsockname()}")
+                sys.exit(1)
+            if ipaddress.IPv6Address(phys6.getsockname()[0]) != ipaddress.IPv6Address("fd00:2::1"):
+                print(f"FAIL: physical IPv6 changed: {phys6.getsockname()}")
+                sys.exit(1)
+            mapped_ip = ipaddress.IPv6Address(mapped.getsockname()[0])
+            if mapped_ip.ipv4_mapped is None or str(mapped_ip.ipv4_mapped) == "10.9.0.1":
+                print(f"FAIL: mapped VPN IPv4 not hidden or family changed: {mapped_ip}")
+                sys.exit(1)
+
+            # A truncated sockaddr can still contain the complete address;
+            # it must agree with the same socket's full-length result.
+            libc = ctypes.CDLL(None, use_errno=True)
+            for sock, length, offset, family, expected in (
+                (s_v4, 8, 4, socket.AF_INET, ip4),
+                (s_v6, 24, 8, socket.AF_INET6, ip6),
+                (mapped, 24, 8, socket.AF_INET6, str(mapped_ip)),
+            ):
+                buf = ctypes.create_string_buffer(length)
+                size = ctypes.c_uint(length)
+                if libc.getsockname(sock.fileno(), buf, ctypes.byref(size)) != 0:
+                    print(f"FAIL: short getsockname errno={ctypes.get_errno()}")
+                    sys.exit(1)
+                address_len = 4 if family == socket.AF_INET else 16
+                short_addr = socket.inet_ntop(family, buf.raw[offset:offset + address_len])
+                if ipaddress.ip_address(short_addr) != ipaddress.ip_address(expected):
+                    print(f"FAIL: short getsockname address {short_addr} != {expected}")
+                    sys.exit(1)
+
+            sys.exit(0)
+        except Exception as e:
+            print(f"FAIL: child exception: {e}")
+            sys.exit(1)
+    else:
+        wpid, status = os.waitpid(pid, 0)
         if status != 0:
             return False
     return True
@@ -907,96 +1185,231 @@ def test_proc_sys_net():
     return True
 
 
-def test_tc_qdisc(vpn0_idx):
-    """Verify tc qdisc dump (RTM_GETQDISC) does not reveal vpn0 to target UID."""
-    print("\n--- tc qdisc checks ---")
+def route_lookup(address, fib_match=False, oif=0, detailed=False, mark=None):
+    request = struct.pack("=IHHII", 36 + (8 if oif else 0) + (8 if mark is not None else 0), 26, 1, 91, 0)
+    request += struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 0, 0, 0, 0, 0x2000 if fib_match else 0)
+    request += struct.pack("=HH4s", 8, 1, socket.inet_aton(address))
+    if oif:
+        request += struct.pack("=HHI", 8, 4, oif)
+    if mark is not None:
+        request += struct.pack("=HHI", 8, 16, mark)
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as nl:
+        nl.settimeout(3)
+        nl.send(request)
+        data = nl.recv(8192)
+    if len(data) < 20:
+        raise AssertionError(f"short route reply length={len(data)}")
+    length, msg_type, flags, seq, pid = struct.unpack_from("=IHHII", data)
+    if seq != 91 or length > len(data):
+        raise AssertionError(f"invalid route reply length={length} seq={seq}")
+    if msg_type == 2:
+        return ("error", -struct.unpack_from("=i", data, 16)[0])
+    if msg_type != 24 or length < 28:
+        raise AssertionError(f"unexpected route message type={msg_type} length={length}")
+    pos = 28
+    index = 0
+    attrs = {}
+    while pos + 4 <= length:
+        alen, atype = struct.unpack_from("=HH", data, pos)
+        if alen < 4 or pos + alen > length:
+            raise AssertionError("invalid route attribute")
+        # Cache counters vary, and RTA_UID reflects the requesting UID.
+        if atype & 0x3fff not in (12, 25):  # RTA_CACHEINFO, RTA_UID
+            attrs[atype & 0x3fff] = data[pos + 4:pos + alen]
+        if atype & 0x3fff == 4 and alen >= 8:
+            index = struct.unpack_from("=I", data, pos + 4)[0]
+        pos += (alen + 3) & ~3
+    if detailed:
+        return ("route", index, data[16:28], tuple(sorted(attrs.items())))
+    return ("route", index)
 
-    def netlink_dump_qdiscs():
-        """Return list of ifindexes present in RTM_NEWQDISC netlink reply."""
-        sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_ROUTE)
-        sock.bind((0, 0))
 
-        # Build RTM_GETQDISC dump request
-        # nlmsghdr: len(4) type(2) flags(2) seq(4) pid(4) = 16 bytes
-        # tcmsg:    family(1) pad(3) ifindex(4) handle(4) parent(4) info(4) = 16 bytes
-        seq = 1
-        tcmsg = struct.pack("BxxxiIII", socket.AF_UNSPEC, 0, 0, 0, 0)
-        nlhdr = struct.pack(
-            "IHHII", 16 + len(tcmsg), RTM_GETQDISC, NLM_F_REQUEST | NLM_F_DUMP, seq, 0
-        )
-        sock.send(nlhdr + tcmsg)
-
-        ifindexes = set()
-        while True:
-            data = sock.recv(65536)
-            offset = 0
-            done = False
-            while offset + 16 <= len(data):
-                nl_len, nl_type, nl_flags, nl_seq, nl_pid = struct.unpack_from(
-                    "IHHII", data, offset
-                )
-                if nl_type == 3:  # NLMSG_DONE
-                    done = True
-                    break
-                if nl_type == 36:  # RTM_NEWQDISC
-                    if offset + 16 + 16 <= len(data):
-                        tc_ifindex = struct.unpack_from("i", data, offset + 16 + 4)[0]
-                        ifindexes.add(tc_ifindex)
-                offset += max(nl_len, 16)
-            if done:
-                break
-        sock.close()
-        return ifindexes
-
-    # Non-target (root): vpn0 must appear
+def test_nexthop_route():
+    """An IPv4 route backed by a nexthop object must not appear in a dump."""
+    nh = subprocess.run(["ip", "nexthop", "add", "id", "987", "dev", "vpn0"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if nh.returncode:
+        print("[nexthop] skipped: nexthop objects unavailable")
+        return "SKIP"
+    route_added = False
     try:
-        indexes = netlink_dump_qdiscs()
-        print(f"[tc_qdisc] Non-target RTM_GETQDISC ifindexes: {sorted(indexes)}")
-        if vpn0_idx not in indexes:
-            print(
-                f"FAIL: tc_qdisc non-target: vpn0 (idx={vpn0_idx}) missing from qdisc dump"
-            )
-            return False
-        print("[tc_qdisc] Non-target: vpn0 present in qdisc dump as expected")
+        route = subprocess.run(["ip", "route", "add", "10.88.0.0/24", "nhid", "987"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if route.returncode:
+            raise AssertionError("could not install nexthop route")
+        route_added = True
+        def dump():
+            return subprocess.check_output(["ip", "-4", "route", "show", "table", "main"], text=True)
+        if "10.88.0.0/24" not in dump():
+            raise AssertionError("nexthop route fixture missing")
+        pid = safe_fork()
+        if pid == 0:
+            try:
+                os.setuid(115555)
+                if "10.88.0.0/24" in dump():
+                    raise AssertionError("nexthop route visible to target")
+                sys.exit(0)
+            except Exception as e:
+                print("FAIL: nexthop route:", e)
+                sys.exit(1)
+        return os.waitpid(pid, 0)[1] == 0
     except Exception as e:
-        print(f"FAIL: tc_qdisc non-target netlink: {e}")
+        print("FAIL: nexthop fixture:", e)
+        return False
+    finally:
+        if route_added:
+            subprocess.run(["ip", "route", "del", "10.88.0.0/24"], stderr=subprocess.DEVNULL)
+        subprocess.run(["ip", "nexthop", "del", "id", "987"], stderr=subprocess.DEVNULL)
+
+
+def test_point_route(vpn0_idx, fib_support=True):
+    try:
+        hidden = route_lookup("10.9.9.1")
+        visible = route_lookup("10.0.2.2")
+        fib_root = route_lookup("10.9.9.1", True) if fib_support else ("route", vpn0_idx)
+        fib_visible = route_lookup("10.0.2.2", True) if fib_support else ("route", 1)
+        cover_index = socket.if_nametoindex("eth0")
+        cover = route_lookup("10.9.9.1", oif=cover_index, detailed=True)
+        fib_cover = route_lookup("10.9.9.1", True, oif=cover_index, detailed=True) if fib_support else None
+        if hidden != ("route", vpn0_idx) or visible[0] != "route" or fib_root != ("route", vpn0_idx) or fib_visible[0] != "route":
+            raise AssertionError(f"root hidden={hidden} visible={visible} fib_hidden={fib_root} fib_visible={fib_visible}")
+        pid = safe_fork()
+        if pid == 0:
+            try:
+                os.setuid(115555)
+                got_hidden = route_lookup("10.9.9.1", detailed=True)
+                marked_hidden = route_lookup("10.9.9.1", mark=0)
+                if marked_hidden != ("error", errno.ENETUNREACH):
+                    raise AssertionError(f"marked hidden route was not rejected: {marked_hidden}")
+                got_visible = route_lookup("10.0.2.2")
+                if got_hidden != cover or got_visible != visible:
+                    raise AssertionError(f"target hidden={got_hidden} visible={got_visible} root_visible={visible} cover={cover}")
+                if fib_support:
+                    if route_lookup("10.9.9.1", True, mark=0) != ("error", errno.ENETUNREACH):
+                        raise AssertionError("marked hidden FIB_MATCH route was not rejected")
+                    fib_hidden = route_lookup("10.9.9.1", True, detailed=True)
+                    fib_got_visible = route_lookup("10.0.2.2", True)
+                    if fib_hidden != fib_cover or fib_got_visible != fib_visible:
+                        raise AssertionError(f"target FIB_MATCH hidden={fib_hidden} visible={fib_got_visible} root_visible={fib_visible} cover={fib_cover}")
+                print(f"[point route] hidden={got_hidden} visible={got_visible}")
+                sys.exit(0)
+            except Exception as e:
+                print(f"FAIL: point route child: {e}")
+                sys.exit(1)
+        return os.waitpid(pid, 0)[1] == 0
+    except Exception as e:
+        print(f"FAIL: point route fixture: {e}")
         return False
 
-    # Target (uid 115555): vpn0 must NOT appear
-    pid = safe_fork()
-    if pid == 0:
-        try:
-            os.setuid(115555)
-            indexes = netlink_dump_qdiscs()
-            print(f"[tc_qdisc] Target RTM_GETQDISC ifindexes: {sorted(indexes)}")
-            if vpn0_idx in indexes:
-                print(
-                    f"FAIL: tc_qdisc target: vpn0 (idx={vpn0_idx}) visible in qdisc dump"
-                )
+
+
+def test_tcp_cover_mss(requested=0):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(4)
+        if requested:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, requested)
+        s.connect(("10.77.0.2", 45678))
+        root_info = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        root_mss = struct.unpack_from("I", root_info, 16)[0]
+        root_rcv_mss = struct.unpack_from("I", root_info, 20)[0]
+        root_mtu = s.getsockopt(socket.IPPROTO_IP, 14)
+        pid = safe_fork()
+        if pid == 0:
+            try:
+                os.setuid(115555)
+                info = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+                shorts = [s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, n) for n in (17, 18, 19, 20)]
+                short_pmtu = [s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, n) for n in (61, 62, 63, 64)]
+                mss = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+                mtu = s.getsockopt(socket.IPPROTO_IP, 14)
+                snd = struct.unpack_from("I", info, 16)[0]
+                pmtu = struct.unpack_from("I", info, 60)[0]
+                if mtu != 1500 or pmtu != mtu or snd != mss or struct.unpack_from("I", info, 20)[0] != root_rcv_mss or (any(short[16:] != info[16:len(short)] for short in shorts)) or (any(short[60:] != info[60:len(short)] for short in short_pmtu)) or (not requested and snd <= root_mss) or (requested and snd != root_mss) or root_mtu != 1200:
+                    print(f"FAIL: cover TCP root_mtu={root_mtu} root_mss={root_mss} mtu={mtu} pmtu={pmtu} snd={snd} maxseg={mss} shorts={[v[16:].hex() for v in shorts]} requested={requested}")
+                    sys.exit(1)
+                print(f"[tcp cover] root_mtu={root_mtu} root_mss={root_mss} target_mtu={mtu} target_mss={snd}")
+                sys.exit(0)
+            except Exception as e:
+                print(f"FAIL: cover TCP child: {e}")
                 sys.exit(1)
-            print("[tc_qdisc] Target: vpn0 hidden from qdisc dump as expected")
-            sys.exit(0)
-        except Exception as e:
-            print(f"FAIL: tc_qdisc child exception: {e}")
-            sys.exit(1)
-    else:
         _, status = os.waitpid(pid, 0)
-        if status != 0:
-            return False
-    return True
+        s.send(b"x")
+        s.close()
+        return status == 0
+    except Exception as e:
+        print(f"FAIL: cover TCP fixture: {e}")
+        return False
 
 
-IP_MTU_DISCOVER = 10
-IP_PMTUDISC_DONT = 0
-IP_PMTUDISC_DO = 2
-IPV6_MTU_DISCOVER = 23
-SOL_UDP = 17
-UDP_SEGMENT = 103
-TCP_INFO = 11
+
+def test_tc_qdisc(vpn0_idx):
+    """A complete qdisc dump hides vpn0 only for the target UID."""
+    def dump():
+        sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+        sock.settimeout(5)
+        try:
+            sock.bind((0, 0))
+            tcmsg = struct.pack("=BxxxiIII", socket.AF_UNSPEC, 0, 0, 0, 0)
+            sock.send(struct.pack("=IHHII", 16 + len(tcmsg), 38, 0x301, 1, 0) + tcmsg)
+            indexes = set()
+            while True:
+                data, _, flags, _ = sock.recvmsg(65536)
+                if flags & socket.MSG_TRUNC:
+                    raise AssertionError("truncated qdisc dump")
+                offset = 0
+                while offset + 16 <= len(data):
+                    length, kind, nlflags, seq, _ = struct.unpack_from("=IHHII", data, offset)
+                    if length < 16 or offset + length > len(data):
+                        raise AssertionError("invalid netlink message")
+                    if seq == 1 and kind == 3:
+                        if nlflags & 0x10:
+                            raise AssertionError("interrupted qdisc dump")
+                        return indexes
+                    if seq == 1 and kind == 2:
+                        raise AssertionError("netlink error: " + str(struct.unpack_from("=i", data, offset + 16)[0]))
+                    if seq == 1 and kind == 36 and length >= 32:
+                        indexes.add(struct.unpack_from("=i", data, offset + 20)[0])
+                    offset += (length + 3) & ~3
+        finally:
+            sock.close()
+    try:
+        visible = dump()
+        if vpn0_idx not in visible:
+            raise AssertionError("vpn0 qdisc fixture missing: " + str(visible))
+        extra_hidden = set()
+        for name in ("vpn1", "vpntest"):
+            try:
+                extra_hidden.add(socket.if_nametoindex(name))
+            except OSError:
+                pass
+        pid = safe_fork()
+        if pid == 0:
+            try:
+                os.setuid(115555)
+                target = dump()
+                if vpn0_idx in target:
+                    raise AssertionError("hidden index in qdisc dump: " + str(target))
+                hidden_indexes = {vpn0_idx}
+                # Capture other hidden fixture indices before switching UID.
+                expected = visible - hidden_indexes - extra_hidden
+                if not expected.issubset(target):
+                    raise AssertionError("visible qdiscs missing: expected=" + str(expected) + " actual=" + str(target))
+                print("[tc_qdisc] target indexes:", sorted(target))
+                sys.exit(0)
+            except Exception as e:
+                print("FAIL: tc_qdisc target:", e)
+                sys.exit(1)
+        _, status = os.waitpid(pid, 0)
+        return status == 0
+    except Exception as e:
+        print("FAIL: tc_qdisc:", e)
+        return False
+
 
 
 def test_pmtu_discover():
-    """setsockopt IP_MTU_DISCOVER=DO must return 0 for target; hook forces pmtudisc=DONT."""
+    """The requested MTU discovery mode survives a set/get round trip."""
     print("\n--- pmtu_discover checks ---")
 
     # Non-target: set DO, getsockopt returns DO (hook inactive)
@@ -1022,18 +1435,18 @@ def test_pmtu_discover():
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             # Must not raise — hook returns 0
             s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_DO)
-            # Hook must have forced pmtudisc to DONT
+            # The kernel must retain the requested mode.
             val = struct.unpack(
                 "i", s.getsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, 4)
             )[0]
             s.close()
-            if val != IP_PMTUDISC_DONT:
+            if val != IP_PMTUDISC_DO:
                 print(
-                    f"FAIL: pmtu_discover target: hook did not force DONT (got {val})"
+                    f"FAIL: pmtu_discover target: expected DO (got {val})"
                 )
                 sys.exit(1)
             print(
-                "[pmtu_discover] Target: setsockopt returned 0, pmtudisc forced to DONT"
+                "[pmtu_discover] Target: setsockopt returned 0, pmtudisc retained"
             )
             sys.exit(0)
         except OSError as e:
@@ -1122,7 +1535,7 @@ def test_ipv6_link_local(vpn0_idx):
 
 
 def test_tcp_info_mss():
-    """getsockopt TCP_INFO with 24-byte buffer must return spoofed MSS=1460 for target."""
+    """An unconnected socket keeps the same MSS fields for both UIDs."""
     print("\n--- tcp_info_mss checks ---")
 
     # Non-target: getsockopt must succeed (baseline)
@@ -1142,6 +1555,8 @@ def test_tcp_info_mss():
         print(f"FAIL: tcp_info_mss non-target: {e}")
         return False
 
+    root_snd_mss, root_rcv_mss = snd_mss, rcv_mss
+
     pid = safe_fork()
     if pid == 0:
         try:
@@ -1157,9 +1572,9 @@ def test_tcp_info_mss():
             print(
                 f"[tcp_info_mss] Target: tcpi_snd_mss={snd_mss} tcpi_rcv_mss={rcv_mss}"
             )
-            if snd_mss != 1460 or rcv_mss != 1460:
+            if snd_mss != root_snd_mss or rcv_mss != root_rcv_mss:
                 print(
-                    f"FAIL: tcp_info_mss target: expected 1460/1460, got {snd_mss}/{rcv_mss}"
+                    f"FAIL: tcp_info_mss target: expected {root_snd_mss}/{root_rcv_mss}, got {snd_mss}/{rcv_mss}"
                 )
                 sys.exit(1)
             sys.exit(0)
@@ -1317,7 +1732,53 @@ def test_netlink_getrule_uid_leak(vpn0_name):
     return True
 
 
+def test_hook_masks():
+    config_path = "/tmp/vpnhide-test-policy.json"
+    with open(config_path) as source:
+        config = json.load(source)
+    def apply(mask):
+        config["globalConfig"]["kernelHookMask"] = mask
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as out:
+            json.dump(config, out)
+            name = out.name
+        try:
+            subprocess.run(["/vpnhide-ctl", "load", name], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            os.unlink(name)
+    def target(command):
+        return subprocess.check_output(command, text=True,
+                                       preexec_fn=lambda: os.setuid(115555))
+    cases = (
+        (3, ["ip", "-6", "addr", "show"], "fd00:9::1"),
+        (4, ["ip", "-4", "addr", "show"], "10.9.0.1"),
+        (7, ["ip", "-4", "route", "show", "table", "main"], "10.9.9.0/24"),
+        (8, ["ip", "-4", "rule", "show"], "iif vpn0"),
+        (5, ["cat", "/proc/net/route"], "vpn0"),
+        (6, ["cat", "/proc/net/ipv6_route"], "vpn0"),
+        (26, ["cat", "/proc/net/dev"], "vpn0:"),
+        (27, ["cat", "/proc/net/if_inet6"], "vpn0"),
+    )
+    try:
+        for bit, command, needle in cases:
+            apply(1 << (31 if bit in (3, 4) else 2))
+            if needle not in target(command):
+                raise AssertionError(f"hook {bit}: fixture missing with unrelated mask")
+            apply(1 << bit)
+            if needle in target(command):
+                raise AssertionError(f"hook {bit}: fixture visible when enabled")
+        return True
+    except Exception as e:
+        print("FAIL: hook masks:", e)
+        return False
+    finally:
+        subprocess.run(["/vpnhide-ctl", "load", config_path], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
+    if "--hook-masks" in sys.argv:
+        sys.exit(0 if test_hook_masks() else 1)
     if len(sys.argv) > 1 and sys.argv[1] == "--allowlist-port-only":
         ok = test_allowlist_local_port()
         sys.exit(0 if ok else 1)
@@ -1340,16 +1801,19 @@ def main():
             results.append((name, "SKIP"))
             return
         ok = fn(*args)
-        tag = "PASS" if ok else "FAIL"
+        tag = "SKIP" if ok == "SKIP" else ("PASS" if ok else "FAIL")
         print(f"RESULT {name}={tag}")
-        if not ok:
+        if tag == "FAIL":
             success = False
         results.append((name, tag))
 
     run("dev_ioctl", test_dev_ioctl, vpn0_idx)
+    run("ifconf_consistency", test_ifconf_consistency)
     run("setsockopt", test_setsockopt, vpn0_idx)
+    run("bind_cold_page", test_bind_cold_page)
+    run("socket_option_roundtrip", test_socket_option_roundtrip)
     run("getsockopt", test_getsockopt, vpn0_idx)
-    run("getsockname", test_getsockname)
+    run("getsockname", test_getsockname_modern)
     run("pktinfo", test_pktinfo, vpn0_idx)
     run("connect_port_block", test_connect_port_block)
     run("bind_port_block", test_bind_port_block)
@@ -1363,6 +1827,9 @@ def main():
     run("gso_asymmetry", None if legacy_pre_416 else test_gso_asymmetry)
     run("ipv6_link_local", test_ipv6_link_local, vpn0_idx)
     run("tcp_info_mss", test_tcp_info_mss)
+    run("tcp_cover_mss", lambda: test_tcp_cover_mss() and test_tcp_cover_mss(1000))
+    run("point_route", test_point_route, vpn0_idx, not legacy_pre_416)
+    run("nexthop_route", test_nexthop_route)
     run("netlink_getrule", test_netlink_getrule, "vpn0")
     run("netlink_getrule_uid_leak", test_netlink_getrule_uid_leak, "vpn0")
 

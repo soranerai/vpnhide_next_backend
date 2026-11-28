@@ -1,4 +1,5 @@
 #include "vpnhide_kmod.h"
+#include <linux/compat.h>
 
 /* --- dev_ioctl hook --- */
 
@@ -55,223 +56,180 @@ struct kretprobe dev_ioctl_krp = {
     .kp.symbol_name = "dev_ioctl",
 };
 
-/* --- inet_ioctl hook --- */
-
-struct inet_ioctl_data {
-  unsigned int cmd;
-  void __user *uarg;
-};
-
-static int inet_ioctl_entry(struct kretprobe_instance *ri,
-                            struct pt_regs *regs) {
-  struct inet_ioctl_data *data;
-  unsigned int cmd = (unsigned int)regs->regs[1];
-
-  switch (cmd) {
-  case SIOCGIFADDR:
-  case SIOCGIFDSTADDR:
-  case SIOCGIFBRDADDR:
-  case SIOCGIFNETMASK:
-    break;
-  default:
-    return 1;
-  }
-
-  if (!is_hook_active(HOOK_DEV_IOCTL, from_kuid(&init_user_ns, current_uid())))
-    return 1;
-
-  if (!is_target_uid())
-    return 1;
-
-  data = (void *)ri->data;
-  data->cmd = cmd;
-  data->uarg = (void __user *)regs->regs[2];
-
-  vpnhide_dbg("inet_ioctl_entry: uid=%u cmd=0x%x\n",
-              from_kuid(&init_user_ns, current_uid()), data->cmd);
-  return 0;
-}
-
-static int inet_ioctl_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
-  struct inet_ioctl_data *data = (void *)ri->data;
-  char name[IFNAMSIZ];
-
-  if (regs_return_value(regs) != 0)
-    return 0;
-
-  if (!data->uarg)
-    return 0;
-
-  if (copy_from_user(name, data->uarg, IFNAMSIZ)) {
-    vpnhide_dbg("inet_ioctl_ret: copy_from_user failed\n");
-    return 0;
-  }
-  name[IFNAMSIZ - 1] = '\0';
-
-  if (is_active_vpn_ifname(name)) {
-    vpnhide_dbg("inet_ioctl_ret: hiding iface=%s cmd=0x%x\n", name, data->cmd);
-    record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 0);
-    regs_set_return_value(regs, -ENODEV);
-  }
-
-  return 0;
-}
-
-struct kretprobe inet_ioctl_krp = {
-    .handler = inet_ioctl_ret,
-    .entry_handler = inet_ioctl_entry,
-    .data_size = sizeof(struct inet_ioctl_data),
+/* IPv4 address ioctls are handled by devinet_ioctl with a kernel-space
+ * ifreq. Return ENODEV there, before inet_ioctl can copy the successful
+ * result to userspace. A return probe on inet_ioctl is too late: it can
+ * change errno but cannot undo the already-visible address. */
+struct kretprobe devinet_ioctl_krp = {
+    .handler = dev_ioctl_ret,
+    .entry_handler = dev_ioctl_entry,
+    .data_size = sizeof(struct dev_ioctl_data),
     .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
-    .kp.symbol_name = "inet_ioctl",
+    .kp.symbol_name = "devinet_ioctl",
 };
 
-/* --- sock_ioctl hook --- */
+/* SIOCGIFCONF must filter before the kernel writes any entries. Redirect the
+ * socket file callbacks rather than inlineable dev_ifconf/inet_gifconf. */
+typedef long (*vh_sock_ioctl_fn)(struct file *, unsigned int, unsigned long);
+typedef int (*vh_inet_gifconf_fn)(struct net_device *, char __user *, int, int);
+static vh_sock_ioctl_fn vh_orig_sock_ioctl;
+#ifdef CONFIG_COMPAT
+static vh_sock_ioctl_fn vh_orig_compat_sock_ioctl;
+#endif
+static vh_inet_gifconf_fn vh_inet_gifconf;
+static bool vh_ifconf_ready;
 
-struct sock_ioctl_data {
-  void __user *argp;
-  struct ifreq __user *user_ifc_req;
-  int ifc_capacity;
-};
+static noinline __nocfi long vh_call_sock_ioctl(vh_sock_ioctl_fn fn, struct file *file,
+                                                unsigned int cmd, unsigned long arg)
+{
+  long ret = fn(file, cmd, arg);
+  barrier();
+  return ret;
+}
+static noinline __nocfi int vh_call_inet_gifconf(struct net_device *dev,
+                                                  char __user *buf, int len, int size)
+{
+  int ret = vh_inet_gifconf(dev, buf, len, size);
+  barrier();
+  return ret;
+}
 
-enum filter_ifconf_result {
-  FILTER_IFCONF_NO_CHANGE,
-  FILTER_IFCONF_CHANGED,
-  FILTER_IFCONF_COPY_FAULT,
-};
-
-static enum filter_ifconf_result filter_ifconf_buf(struct ifreq __user *usr_ifr,
-                                                   int n, int *out_len) {
-  struct ifreq tmp;
-  int i, dst = 0;
-
-  for (i = 0; i < n; i++) {
-    if (copy_from_user(&tmp, &usr_ifr[i], sizeof(tmp)))
-      return FILTER_IFCONF_COPY_FAULT;
-    tmp.ifr_name[IFNAMSIZ - 1] = '\0';
-    if (is_active_vpn_ifname(tmp.ifr_name))
+static long vh_ifconf(struct file *file, unsigned long arg, bool compat)
+{
+  struct socket *sock = file ? file->private_data : NULL;
+  struct net_device *dev;
+  struct ifconf ifc;
+  char __user *buf;
+  int len, total = 0, done, size;
+#ifdef CONFIG_COMPAT
+  struct compat_ifconf ifc32;
+#endif
+  if (!sock || !sock->sk)
+    return -ENOTSOCK;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+  /* Older native sock_ioctl first gives the protocol its ioctl. Compat has
+   * a separate SIOCGIFCONF dispatch and does not do this. */
+  if (!compat) {
+    int err = READ_ONCE(sock->ops)->ioctl(sock, SIOCGIFCONF, arg);
+    if (err != -ENOIOCTLCMD)
+      return err;
+  }
+#endif
+#ifdef CONFIG_COMPAT
+  if (compat) {
+    if (copy_from_user(&ifc32, (void __user *)arg, sizeof(ifc32)))
+      return -EFAULT;
+    buf = compat_ptr(ifc32.ifcbuf);
+    len = ifc32.ifc_len;
+    size = sizeof(struct compat_ifreq);
+  } else
+#endif
+  {
+    if (copy_from_user(&ifc, (void __user *)arg, sizeof(ifc)))
+      return -EFAULT;
+    buf = ifc.ifc_buf;
+    len = ifc.ifc_len;
+    size = sizeof(struct ifreq);
+  }
+  rtnl_lock();
+  for_each_netdev(sock_net(sock->sk), dev) {
+    if (is_active_vpn_ifindex(dev->ifindex)) {
+      record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 0);
       continue;
-    if (dst != i) {
-      if (copy_to_user(&usr_ifr[dst], &tmp, sizeof(tmp)))
-        return FILTER_IFCONF_COPY_FAULT;
     }
-    dst++;
-  }
-
-  if (dst == n)
-    return FILTER_IFCONF_NO_CHANGE;
-  *out_len = dst * (int)sizeof(struct ifreq);
-  return FILTER_IFCONF_CHANGED;
-}
-
-/* SIOCGIFCONF writes only the returned entries.  Anything beyond ifc_len is
- * caller-owned memory and may still contain entries from a previous query.
- * RKNHardering deliberately inspects that tail, so compacting the visible
- * entries alone is not sufficient. */
-static bool clear_ifconf_tail(struct ifreq __user *usr_ifr,
-                              int start_len, int capacity_len) {
-  unsigned long tail_len;
-
-  if (!usr_ifr || start_len < 0 || capacity_len <= start_len)
-    return true;
-
-  tail_len = (unsigned long)(capacity_len - start_len);
-  if (clear_user((char __user *)usr_ifr + start_len, tail_len) != 0)
-    return false;
-  return true;
-}
-
-static int sock_ioctl_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
-  struct sock_ioctl_data *data = (void *)ri->data;
-  struct ifconf __user *uifc;
-  struct ifconf ifc;
-  int orig_len;
-  int filtered_len;
-  enum filter_ifconf_result res;
-
-  vpnhide_dbg("sock_ioctl_ret: retval=%ld argp=%px\n", regs_return_value(regs),
-              data->argp);
-
-  if (regs_return_value(regs) != 0 || !data->argp)
-    return 0;
-
-  uifc = data->argp;
-  if (copy_from_user(&ifc, uifc, sizeof(ifc)))
-    return 0;
-  if (!ifc.ifc_req || ifc.ifc_len < 0)
-    return 0;
-
-  /* Use the pointer captured before the ioctl returns.  This also prevents a
-   * concurrent userspace mutation of ifc_req from changing the range we
-   * compact or clear. */
-  ifc.ifc_req = data->user_ifc_req;
-  if (ifc.ifc_len > data->ifc_capacity)
-    ifc.ifc_len = data->ifc_capacity;
-
-  orig_len = ifc.ifc_len;
-  res = filter_ifconf_buf(ifc.ifc_req, ifc.ifc_len / (int)sizeof(struct ifreq),
-                          &ifc.ifc_len);
-
-  if (res == FILTER_IFCONF_COPY_FAULT) {
-    vpnhide_dbg("ifconf: copy fault during filter; ifc_len untouched\n");
-    return 0;
-  }
-
-  filtered_len = ifc.ifc_len;
-  if (!clear_ifconf_tail(ifc.ifc_req, filtered_len, data->ifc_capacity)) {
-    vpnhide_dbg("ifconf: failed to clear tail start=%d capacity=%d\n",
-                filtered_len, data->ifc_capacity);
-    return 0;
-  }
-
-  if (res == FILTER_IFCONF_CHANGED) {
-    if (put_user(ifc.ifc_len, &uifc->ifc_len)) {
-      vpnhide_dbg("ifconf: put_user(ifc_len=%d) failed; userspace will see compacted buffer with stale length\n",
-                  ifc.ifc_len);
-      return 0;
+    done = vh_call_inet_gifconf(dev, buf ? buf + total : NULL,
+                                buf ? len - total : 0, size);
+    if (done < 0) {
+      rtnl_unlock();
+      return -EFAULT;
     }
-    record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 0);
-    vpnhide_dbg("ifconf filtered %d -> %d bytes\n", orig_len, ifc.ifc_len);
+    total += done;
   }
-
-  return 0;
+  rtnl_unlock();
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+#ifdef CONFIG_COMPAT
+  if (compat) {
+    ifc32.ifc_len = total;
+    return copy_to_user((void __user *)arg, &ifc32, sizeof(ifc32)) ? -EFAULT : 0;
+  }
+#endif
+  ifc.ifc_len = total;
+  return copy_to_user((void __user *)arg, &ifc, sizeof(ifc)) ? -EFAULT : 0;
+#else
+  return put_user(total, (int __user *)arg) ? -EFAULT : 0;
+#endif
 }
 
-static int sock_ioctl_entry(struct kretprobe_instance *ri,
-                            struct pt_regs *regs) {
-  struct sock_ioctl_data *data;
-  struct ifconf ifc;
-  unsigned int cmd = (unsigned int)regs->regs[1];
-  unsigned long arg = (unsigned long)regs->regs[2];
-
-  if (!is_hook_active(HOOK_SOCK_IOCTL, from_kuid(&init_user_ns, current_uid())))
-    return 1;
-
-  if (cmd != SIOCGIFCONF)
-    return 1;
-
-  if (!is_target_uid())
-    return 1;
-
-  if (copy_from_user(&ifc, (void __user *)arg, sizeof(ifc)) ||
-      !ifc.ifc_req || ifc.ifc_len <= 0)
-    return 1;
-
-  data = (void *)ri->data;
-  data->argp = (void __user *)arg;
-  data->user_ifc_req = ifc.ifc_req;
-  data->ifc_capacity = ifc.ifc_len;
-  vpnhide_dbg("sock_ioctl_entry: uid=%u SIOCGIFCONF argp=%px\n",
-              from_kuid(&init_user_ns, current_uid()), data->argp);
-  return 0;
+static noinline long vh_sock_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+  if (cmd == SIOCGIFCONF && is_hook_active(HOOK_SOCK_IOCTL, uid) && is_target_uid_val(uid))
+    return vh_ifconf(file, arg, in_compat_syscall());
+  return vh_call_sock_ioctl(vh_orig_sock_ioctl, file, cmd, arg);
 }
-
-struct kretprobe sock_ioctl_krp = {
-    .handler = sock_ioctl_ret,
-    .entry_handler = sock_ioctl_entry,
-    .data_size = sizeof(struct sock_ioctl_data),
-    .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
-    .kp.symbol_name = "sock_ioctl",
+#ifdef CONFIG_COMPAT
+static noinline long vh_compat_sock_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+  if (cmd == SIOCGIFCONF && is_hook_active(HOOK_SOCK_IOCTL, uid) && is_target_uid_val(uid))
+    return vh_ifconf(file, arg, true);
+  return vh_call_sock_ioctl(vh_orig_compat_sock_ioctl, file, cmd, arg);
+}
+#endif
+static int vh_ifconf_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+  if (!READ_ONCE(vh_ifconf_ready) || within_module(regs->regs[30], THIS_MODULE))
+    return 0;
+#ifdef CONFIG_COMPAT
+  if (kp->addr == (kprobe_opcode_t *)vh_orig_compat_sock_ioctl)
+    instruction_pointer_set(regs, (unsigned long)vh_compat_sock_ioctl);
+  else
+#endif
+    instruction_pointer_set(regs, (unsigned long)vh_sock_ioctl);
+  return 1;
+}
+static void vh_ifconf_post(struct kprobe *kp, struct pt_regs *regs, unsigned long flags)
+{
+  (void)kp; (void)regs; (void)flags;
+}
+static struct kprobe vh_ifconf_kp = {
+  .symbol_name = "sock_ioctl", .pre_handler = vh_ifconf_pre, .post_handler = vh_ifconf_post,
 };
+#ifdef CONFIG_COMPAT
+static struct kprobe vh_compat_ifconf_kp = {
+  .symbol_name = "compat_sock_ioctl", .pre_handler = vh_ifconf_pre, .post_handler = vh_ifconf_post,
+};
+#endif
+int register_ifconf_redirect(void)
+{
+  struct kprobe lookup = { .symbol_name = "inet_gifconf" };
+  int ret = register_kprobe(&lookup);
+  if (ret)
+    return ret;
+  vh_inet_gifconf = (vh_inet_gifconf_fn)lookup.addr;
+  unregister_kprobe(&lookup);
+  ret = register_kprobe(&vh_ifconf_kp);
+  if (ret)
+    return ret;
+  vh_orig_sock_ioctl = (vh_sock_ioctl_fn)vh_ifconf_kp.addr;
+#ifdef CONFIG_COMPAT
+  ret = register_kprobe(&vh_compat_ifconf_kp);
+  if (ret) {
+    unregister_kprobe(&vh_ifconf_kp);
+    return ret;
+  }
+  vh_orig_compat_sock_ioctl = (vh_sock_ioctl_fn)vh_compat_ifconf_kp.addr;
+#endif
+  return 0;
+}
+void enable_ifconf_redirect(void) { WRITE_ONCE(vh_ifconf_ready, true); }
+void rollback_ifconf_redirect(void)
+{
+#ifdef CONFIG_COMPAT
+  unregister_kprobe(&vh_compat_ifconf_kp);
+#endif
+  unregister_kprobe(&vh_ifconf_kp);
+}
 
 /* --- Netlink link/address info hooks --- */
 
@@ -944,14 +902,22 @@ static int fib_dump_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
 
 static int fib_dump_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
   struct fib_dump_data *data = (void *)ri->data;
+  struct nlmsghdr hdr;
+  bool single = false;
 
   if (!data->should_filter || !data->skb)
     return 0;
 
   if (regs_return_value(regs) >= 0) {
+    /* Dump messages are multipart. A non-multipart message is a point
+     * RTM_F_FIB_MATCH reply: return an error rather than send an empty skb. */
+    if (data->skb->len >= data->saved_len + sizeof(hdr) &&
+        !skb_copy_bits(data->skb, data->saved_len, &hdr, sizeof(hdr)) &&
+        hdr.nlmsg_type == RTM_NEWROUTE && !(hdr.nlmsg_flags & NLM_F_MULTI))
+      single = true;
     record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 1);
     skb_trim(data->skb, data->saved_len);
-    regs_set_return_value(regs, 0);
+    regs_set_return_value(regs, single ? -ENETUNREACH : 0);
   }
   return 0;
 }
@@ -1116,84 +1082,190 @@ struct kretprobe rt6_fill_krp = {
     .kp.symbol_name = "rt6_fill_node",
 };
 
-struct rt_fill_data {
-  struct sk_buff *skb;
-  unsigned int saved_len;
-  bool should_filter;
-};
+/* Re-run a simple IPv4 route query through the cover interface before the
+ * kernel builds its reply. The cloned request preserves netlink metadata and
+ * leaves the caller's request intact. */
+typedef int (*vh_getroute_fn)(struct sk_buff *, struct nlmsghdr *, struct netlink_ext_ack *);
+typedef struct rtable *(*vh_route_lookup_fn)(struct net *, struct flowi4 *, const struct sk_buff *);
+static vh_getroute_fn vh_original_getroute;
+static vh_route_lookup_fn vh_route_lookup;
+static bool vh_getroute_ready;
 
-static int rt_fill_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
-  struct rt_fill_data *data;
-  struct net_device *dev = NULL;
-  struct rtable *rt = NULL;
-  struct sk_buff *skb = NULL;
-  struct net_device *dev_ptr = NULL;
-  unsigned int temp_len = 0;
-  bool is_vpn = false;
-
-  if (!is_hook_active(HOOK_RT_FILL, from_kuid(&init_user_ns, current_uid())))
-    return 1;
-
-  if (!is_target_uid())
-    return 1;
-
-  rt = (struct rtable *)regs->regs[3];
-  skb = (struct sk_buff *)regs->regs[7];
-
-  if (rt) {
-    if (copy_from_kernel_nofault(&dev_ptr, &rt->dst.dev, sizeof(dev_ptr)) ==
-            0 &&
-        dev_ptr) {
-      dev = dev_ptr;
-    }
-  }
-
-  rcu_read_lock();
-  if (dev && is_active_vpn_ifindex(dev->ifindex)) {
-    is_vpn = true;
-  }
-  rcu_read_unlock();
-
-  if (!is_vpn)
-    return 1;
-
-  data = (void *)ri->data;
-  data->should_filter = true;
-  data->skb = NULL;
-  data->saved_len = 0;
-
-  if (skb) {
-    if (copy_from_kernel_nofault(&temp_len, &skb->len, sizeof(temp_len)) == 0) {
-      data->skb = skb;
-      data->saved_len = temp_len;
-    }
-  }
-
-  vpnhide_dbg("rt_fill_entry: hiding route via index %d\n", dev->ifindex);
-
-  return 0;
+static noinline __nocfi int vh_call_getroute(struct sk_buff *skb, struct nlmsghdr *nlh,
+                                           struct netlink_ext_ack *extack)
+{
+  int ret = vh_original_getroute(skb, nlh, extack);
+  barrier();
+  return ret;
 }
 
-static int rt_fill_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
-  struct rt_fill_data *data = (void *)ri->data;
+static noinline __nocfi struct rtable *vh_call_route_lookup(struct net *net,
+                                                             struct flowi4 *fl)
+{
+  struct rtable *rt = vh_route_lookup(net, fl, NULL);
+  barrier();
+  return rt;
+}
 
-  if (!data->should_filter || !data->skb)
+static noinline int vh_getroute(struct sk_buff *skb, struct nlmsghdr *nlh,
+                                struct netlink_ext_ack *extack)
+{
+  struct rtmsg *rtm;
+  struct rtattr *attr;
+  struct flowi4 fl = {};
+  struct rtable *rt;
+  struct sk_buff *copy;
+  struct nlmsghdr *copy_nlh;
+  struct rtattr *oif;
+  struct net *net;
+  int cover, ret;
+  bool hidden;
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+  if (!skb || !skb->sk || !nlh || !vh_route_lookup ||
+      !is_hook_active(HOOK_RT_FILL, uid) || !is_target_uid_val(uid))
+    goto original;
+  cover = atomic_read(&global_cover_ifindex);
+  if (cover <= 0 || is_active_vpn_ifindex(cover) ||
+      (void *)nlh != (void *)skb->data || skb_is_nonlinear(skb) ||
+      nlh->nlmsg_type != RTM_GETROUTE || (nlh->nlmsg_flags & NLM_F_DUMP) ||
+      nlh->nlmsg_len != NLMSG_LENGTH(sizeof(struct rtmsg)) + RTA_LENGTH(sizeof(__be32)) ||
+      NLMSG_ALIGN(nlh->nlmsg_len) != skb->len)
+    goto original;
+  rtm = NLMSG_DATA(nlh);
+  attr = RTM_RTA(rtm);
+  if (rtm->rtm_family != AF_INET || rtm->rtm_dst_len != 32 ||
+      rtm->rtm_src_len || rtm->rtm_tos ||
+      (attr->rta_type & NLA_TYPE_MASK) != RTA_DST ||
+      attr->rta_len != RTA_LENGTH(sizeof(__be32)))
+    goto original;
+  memcpy(&fl.daddr, RTA_DATA(attr), sizeof(fl.daddr));
+  fl.flowi4_uid = current_uid();
+  fl.flowi4_proto = IPPROTO_UDP;
+  net = sock_net(skb->sk);
+  rt = vh_call_route_lookup(net, &fl);
+  if (IS_ERR(rt))
+    goto original;
+  hidden = rt->dst.dev && is_active_vpn_ifindex(rt->dst.dev->ifindex);
+  ip_rt_put(rt);
+  if (!hidden)
+    goto original;
+  copy = skb_copy_expand(skb, skb_headroom(skb), RTA_SPACE(sizeof(u32)), GFP_KERNEL);
+  if (!copy)
+    goto original;
+  copy->sk = skb->sk;
+  copy_nlh = (struct nlmsghdr *)copy->data;
+  oif = (struct rtattr *)skb_put(copy, RTA_SPACE(sizeof(u32)));
+  oif->rta_type = RTA_OIF;
+  oif->rta_len = RTA_LENGTH(sizeof(u32));
+  memcpy(RTA_DATA(oif), &cover, sizeof(u32));
+  copy_nlh->nlmsg_len += RTA_SPACE(sizeof(u32));
+  ret = vh_call_getroute(copy, copy_nlh, extack);
+  copy->sk = NULL;
+  kfree_skb(copy);
+  return ret;
+original:
+  return vh_call_getroute(skb, nlh, extack);
+}
+
+static int vh_getroute_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+  (void)kp;
+  if (!READ_ONCE(vh_getroute_ready) || within_module(regs->regs[30], THIS_MODULE))
     return 0;
-
-  if (regs_return_value(regs) >= 0) {
-    record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 1);
-    skb_trim(data->skb, data->saved_len);
-    regs_set_return_value(regs, 0);
-  }
+  instruction_pointer_set(regs, (unsigned long)vh_getroute);
+  return 1;
+}
+static void vh_getroute_post(struct kprobe *kp, struct pt_regs *regs, unsigned long flags)
+{
+  (void)kp; (void)regs; (void)flags;
+}
+static struct kprobe vh_getroute_kp = {
+  .symbol_name = "inet_rtm_getroute", .pre_handler = vh_getroute_pre,
+  .post_handler = vh_getroute_post,
+};
+int register_getroute_redirect(void)
+{
+  struct kprobe lookup = { .symbol_name = "ip_route_output_key_hash" };
+  int ret = register_kprobe(&lookup);
+  if (ret)
+    return ret;
+  vh_route_lookup = (vh_route_lookup_fn)lookup.addr;
+  unregister_kprobe(&lookup);
+  ret = register_kprobe(&vh_getroute_kp);
+  if (ret)
+    return ret;
+  vh_original_getroute = (vh_getroute_fn)vh_getroute_kp.addr;
   return 0;
 }
+void enable_getroute_redirect(void) { WRITE_ONCE(vh_getroute_ready, true); }
+void rollback_getroute_redirect(void) { unregister_kprobe(&vh_getroute_kp); }
 
-struct kretprobe rt_fill_krp = {
-    .handler = rt_fill_ret,
-    .entry_handler = rt_fill_entry,
-    .data_size = sizeof(struct rt_fill_data),
-    .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
-    .kp.symbol_name = "rt_fill_info",
+/* Point route replies are serialized before netlink_unicast, avoiding the
+ * LTO-dependent rt_fill_info and inlined rtnl_unicast ABIs. */
+static bool vh_route_reply_has_hidden_oif(struct sk_buff *skb)
+{
+  struct nlmsghdr hdr;
+  struct rtmsg route;
+  unsigned int pos, end;
+
+  if (!skb || skb_copy_bits(skb, 0, &hdr, sizeof(hdr)) ||
+      hdr.nlmsg_type != RTM_NEWROUTE ||
+      hdr.nlmsg_len < NLMSG_LENGTH(sizeof(route)) || hdr.nlmsg_len > skb->len ||
+      skb_copy_bits(skb, NLMSG_HDRLEN, &route, sizeof(route)) ||
+      route.rtm_family != AF_INET)
+    return false;
+  pos = NLMSG_LENGTH(sizeof(route));
+  end = hdr.nlmsg_len;
+  while (pos + sizeof(struct rtattr) <= end) {
+    struct rtattr attr;
+    u32 ifindex;
+    unsigned int step;
+    if (skb_copy_bits(skb, pos, &attr, sizeof(attr)) ||
+        attr.rta_len < sizeof(attr) || attr.rta_len > end - pos)
+      return false;
+    if ((attr.rta_type & NLA_TYPE_MASK) == RTA_OIF &&
+        attr.rta_len >= RTA_LENGTH(sizeof(ifindex)) &&
+        !skb_copy_bits(skb, pos + RTA_LENGTH(0), &ifindex, sizeof(ifindex)) &&
+        is_active_vpn_ifindex(ifindex))
+      return true;
+    step = RTA_ALIGN(attr.rta_len);
+    if (step > end - pos)
+      break;
+    pos += step;
+  }
+  return false;
+}
+
+static int vh_rtnl_unicast_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+  struct sock *sender = (struct sock *)regs->regs[0];
+  struct sk_buff *skb = (struct sk_buff *)regs->regs[1];
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+  (void)kp;
+  /* Limit interception to the network namespace's kernel routing socket. */
+  if (!sender || sender->sk_protocol != NETLINK_ROUTE ||
+      sock_net(sender)->rtnl != sender ||
+      !is_hook_active(HOOK_RT_FILL, uid) || !is_target_uid_val(uid) ||
+      !vh_route_reply_has_hidden_oif(skb))
+    return 0;
+  record_kmod_intercept(uid, 1);
+  kfree_skb(skb);
+  regs_set_return_value(regs, -ENETUNREACH);
+  instruction_pointer_set(regs, regs->regs[30]);
+  return 1;
+}
+
+static void vh_rtnl_unicast_post(struct kprobe *kp, struct pt_regs *regs,
+                                 unsigned long flags)
+{
+  (void)kp; (void)regs; (void)flags;
+}
+
+struct kprobe rt_unicast_kp = {
+  .symbol_name = "netlink_unicast",
+  .pre_handler = vh_rtnl_unicast_pre,
+  .post_handler = vh_rtnl_unicast_post,
 };
 
 /* --- TC fill qdisc hook --- */
@@ -1228,7 +1300,8 @@ static int tc_fill_qdisc_ret(struct kretprobe_instance *ri,
   const size_t ifindex_off = sizeof(struct nlmsghdr) + 4;
   int ifindex = 0;
 
-  if (regs_return_value(regs) != 0)
+  /* tc_fill_qdisc returns the resulting skb length on success, not zero. */
+  if ((long)regs_return_value(regs) < 0)
     return 0;
   if (!skb || !skb->data)
     return 0;

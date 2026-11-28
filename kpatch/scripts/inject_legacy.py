@@ -67,6 +67,9 @@ def fib_rule_uses_uid_range() -> bool:
 
 
 def inject_filters(profile: str) -> None:
+    common.migrate_hook("net/sched/sch_api.c", "tc_fill_qdisc",
+                        "if (vpnhide_should_hide_dev(qdisc_dev(q)))\n\t\tgoto out_nlmsg_trim;",
+                        "if (vpnhide_should_hide_qdisc(qdisc_dev(q)))\n\t\treturn 0;")
     if fib_rule_uses_uid_range():
         rule_uid_filter = (
             "\t\t{\n"
@@ -96,8 +99,8 @@ def inject_filters(profile: str) -> None:
          "#ifdef CONFIG_VPNHIDE\n\tif (dev && vpnhide_should_hide_dev(dev))\n\t\treturn 0;\n#endif\n\n",
          "vpnhide_should_hide_dev(dev)"),
         ("net/sched/sch_api.c", "tc_fill_qdisc", "\tnlh = nlmsg_put(",
-         "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_should_hide_dev(qdisc_dev(q)))\n\t\tgoto out_nlmsg_trim;\n#endif\n",
-         "vpnhide_should_hide_dev(qdisc_dev(q))"),
+         "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_should_hide_qdisc(qdisc_dev(q)))\n\t\treturn 0;\n#endif\n",
+         "vpnhide_should_hide_qdisc(qdisc_dev(q))"),
     ]
     if profile == "android12-5.4":
         # Some Android common 5.4 derivatives backport BPF iterators for
@@ -200,7 +203,62 @@ def inject_filters(profile: str) -> None:
         ]
     for spec in specs:
         rel, func, anchor, block, marker, *after = spec
+        common.ensure_include(rel)
+        block, marker = common.adjust_filter(rel, func, block, marker)
         insert(rel, func, anchor, block, marker, before=not bool(after and after[0]))
+
+
+def inject_compat_getsockopt() -> None:
+    rel = "net/compat.c"
+    text = common.read(rel)
+    marker = "COMPAT_SYSCALL_DEFINE5(getsockopt,"
+    if marker not in text:
+        return
+    common.ensure_include(rel)
+    text = common.read(rel)
+    start = text.index(marker)
+    if "__compat_sys_getsockopt(" in text[:start]:
+        start = text.rfind("static int __compat_sys_getsockopt(", 0, start)
+        if start < 0:
+            common.fail(f"{rel}: compat getsockopt helper definition missing")
+    brace = text.find("{", start)
+    if brace < 0:
+        common.fail(f"{rel}: compat getsockopt body missing")
+    depth = 0
+    end = -1
+    for pos in range(brace, len(text)):
+        if text[pos] == "{":
+            depth += 1
+        elif text[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos + 1
+                break
+    if end < 0:
+        common.fail(f"{rel}: compat getsockopt body not closed")
+    body = text[start:end]
+    hook = "vpnhide_getsockopt_post(sock, level, optname, optval, optlen)"
+    if hook in body:
+        return
+    anchor = "\t\tsockfd_put(sock);"
+    point = body.rfind(anchor)
+    if point < 0:
+        common.fail(f"{rel}: compat getsockopt final sockfd_put missing")
+    block = "#ifdef CONFIG_VPNHIDE\n\t\tif (!err)\n\t\t\t" + hook + ";\n#endif\n"
+    text = text[:start + point] + block + text[start + point:]
+    common.write(rel, text)
+
+
+def inject_socket_bind_index() -> None:
+    rel = "net/core/sock.c"
+    common.ensure_include(rel)
+    text = common.read(rel)
+    if "sock_bindtoindex_locked(" in text:
+        common.inject_socket_bind_index()
+        return
+    insert(rel, "sock_setbindtodevice", "\tlock_sock(sk);",
+           "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_deny_bind_index(sk, index))\n\t\treturn -ENODEV;\n#endif\n",
+           "vpnhide_deny_bind_index(sk, index)")
 
 
 def inject_socket() -> None:
@@ -354,10 +412,13 @@ def main() -> int:
         common.inject_dev_ioctl()
         inject_filters(sys.argv[2])
         common.inject_address_paths()
+        common.inject_point_route()
         if uses_pre54_socket_layout(sys.argv[2]):
             inject_socket_adjacent_pre54()
         else:
             common.inject_socket_adjacent()
+        inject_socket_bind_index()
+        inject_compat_getsockopt()
         if uses_pre54_socket_layout(sys.argv[2]):
             inject_socket_pre54()
         else:
