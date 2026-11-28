@@ -47,12 +47,21 @@ int main(void)
     vh_tls_alignment = 1;
     pid_t pid;
     if (fd < 0 || sizeof(void *) != 4) return 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "vpn0", 5)) return 1;
     rc = check(fd, 0);
     if (rc) { printf("compat non-target failed: %d errno=%d\n", rc, errno); return 1; }
     pid = fork();
     if (pid < 0) return 1;
     if (!pid) {
+        char name[IFNAMSIZ];
+        socklen_t len = sizeof(name);
         if (setuid(115555)) _exit(1);
+        memset(name, 'X', sizeof(name));
+        if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, &len) ||
+            len || memcmp(name, "\0\0\0\0\0", 5)) {
+            dprintf(2, "compat getsockopt leaked bound interface bytes errno=%d\n", errno);
+            _exit(1);
+        }
         rc = check(fd, 1);
         if (rc) dprintf(2, "compat target failed: %d errno=%d\n", rc, errno);
         _exit(rc ? 1 : 0);

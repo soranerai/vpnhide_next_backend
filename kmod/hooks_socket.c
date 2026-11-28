@@ -696,7 +696,7 @@ static int sock_getsockopt_ret(struct kretprobe_instance *ri,
       vpnhide_dbg("sock_getsockopt_ret: spoofing empty SO_BINDTODEVICE (was %s)\n",
                   name);
 
-      if (put_user('\0', (char __user *)data->optval) == 0 &&
+      if (clear_user(data->optval, len) == 0 &&
           put_user(0, data->optlen) == 0) {
         /* Success */
       }

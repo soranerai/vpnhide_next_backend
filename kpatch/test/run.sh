@@ -93,6 +93,14 @@ VTESTS="$HERE/vector_tests.py"
 [ -f "$VTESTS" ] || { echo "ERROR: vector_tests.py not found"; exit 2; }
 cp "$VTESTS"         "$RFS/vector_tests.py"
 cp "$HERE/init.sh"   "$RFS/init"
+if [ -f "$HERE/../../kmod/test/.cache/ifconf-compat" ]; then
+    cp "$HERE/../../kmod/test/.cache/ifconf-compat" "$RFS/ifconf-compat"
+    chmod +x "$RFS/ifconf-compat"
+fi
+if [ -f "$HERE/../../kmod/test/.cache/socket-compat" ]; then
+    cp "$HERE/../../kmod/test/.cache/socket-compat" "$RFS/socket-compat"
+    chmod +x "$RFS/socket-compat"
+fi
 chmod +x "$RFS/init" "$RFS/vpnhide-ctl" "$RFS/vpnhide-daemon" "$RFS/vector_tests.py"
 
 ( cd "$RFS" && find . | cpio -o -H newc 2>/dev/null | gzip > "$WORK/initramfs.cpio.gz" )
@@ -101,9 +109,13 @@ LOG="$WORK/serial.log"
 BOOT_TIMEOUT="${VPNHIDE_QEMU_TIMEOUT:-300}"
 QEMU_MEM="${VPNHIDE_QEMU_MEM:-512M}"
 QEMU_SMP="${VPNHIDE_QEMU_SMP:-1}"
+QEMU_MACHINE="virt,gic-version=3"
+case "$KMI" in
+    *-6.12) QEMU_MACHINE="virt,gic-version=3,virtualization=on" ;;
+esac
 echo "[run/kpatch] $KMI: booting $(basename "$IMAGE") in QEMU (TCG, no KVM)…"
 timeout "$BOOT_TIMEOUT" "$QEMU_BIN" \
-    -machine virt,gic-version=3 -cpu cortex-a57 -accel tcg,thread=multi,tb-size=1024 \
+    -machine "$QEMU_MACHINE" -cpu cortex-a57 -accel tcg,thread=multi,tb-size=1024 \
     -smp "$QEMU_SMP" -m "$QEMU_MEM" \
     -kernel "$IMAGE" -initrd "$WORK/initramfs.cpio.gz" \
     -append "earlycon=pl011,mmio32,0x09000000 console=ttyAMA0 panic=-1 rdinit=/init" \

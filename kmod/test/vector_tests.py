@@ -423,6 +423,14 @@ def test_getsockopt(vpn0_idx):
         try:
             os.setuid(115555)
             # 1. getsockopt SO_BINDTODEVICE
+            libc = ctypes.CDLL(None, use_errno=True)
+            raw = ctypes.create_string_buffer(b"X" * 32, 32)
+            raw_len = ctypes.c_uint(len(raw))
+            if libc.getsockopt(s_dev.fileno(), socket.SOL_SOCKET, SO_BINDTODEVICE,
+                               raw, ctypes.byref(raw_len)) != 0:
+                raise OSError(ctypes.get_errno(), "getsockopt SO_BINDTODEVICE")
+            if raw_len.value != 0 or raw.raw[:5] != b"\0" * 5:
+                raise AssertionError(f"bound interface bytes leaked: {raw.raw[:5]!r}")
             val = s_dev.getsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, 256)
             clean_val = val.strip(b"\x00")
             print(

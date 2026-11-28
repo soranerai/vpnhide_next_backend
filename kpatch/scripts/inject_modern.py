@@ -186,13 +186,77 @@ def inject_bpf() -> None:
     )
 
 
+def migrate_hook(relpath: str, function: str, old: str, new: str) -> None:
+    text = read(relpath)
+    start, end = function_span(text, function)
+    body = text[start:end]
+    if old not in body:
+        return
+    if body.count(old) != 1:
+        fail(f"{relpath}:{function}: ambiguous previous hook")
+    write(relpath, text[:start] + body.replace(old, new, 1) + text[end:])
+
+
+def adjust_filter(rel: str, func: str, block: str, marker: str) -> tuple[str, str]:
+    """Keep each injected filter tied to the corresponding kmod hook."""
+    old = block
+    intermediate = None
+    if func == "fib_nl_fill_rule":
+        block = ("#ifdef CONFIG_VPNHIDE\n"
+                 "\tif (vpnhide_skip_fib_rule(skb, rule))\n\t\treturn 0;\n"
+                 "#endif\n\n")
+        marker = "vpnhide_skip_fib_rule(skb, rule)"
+    else:
+        hooks = {"dev_seq_show": "DEV_SEQ", "fib_dump_info": "FIB_DUMP",
+                 "fib_route_seq_show": "FIB_ROUTE", "ipv6_route_seq_show": "IPV6_ROUTE",
+                 "ipv6_route_native_seq_show": "IPV6_ROUTE", "rt6_fill_node": "RT6_FILL"}
+        hook = hooks.get(func)
+        if hook:
+            import re
+            def replace(match):
+                return f"vpnhide_should_hide_dev_hook({match.group(1)}, VPNHIDE_HOOK_{hook})"
+            pattern = r"vpnhide_should_hide_dev\((\(struct net_device \*\)v|[^()]*)\)"
+            block = re.sub(pattern, replace, block)
+            marker = re.sub(pattern, replace, marker)
+        if func in ("fib_dump_info", "fib_route_seq_show") and "fi->fib_nh[0].fib_nh_dev" in block:
+            nh_header = ROOT / "include/net/nexthop.h"
+            if nh_header.exists() and "fib_info_nhc(" in nh_header.read_text():
+                intermediate = block
+                source = read(rel)
+                if "#include <net/nexthop.h>" not in source:
+                    source = source.replace("#include <linux/vpnhide.h>",
+                                            "#include <linux/vpnhide.h>\n#include <net/nexthop.h>", 1)
+                    write(rel, source)
+                block = block.replace("fi && !fi->nh && fi->fib_nh[0].fib_nh_dev &&",
+                                      "fi && fib_info_num_path(fi) && fib_info_nhc(fi, 0) &&")
+                block = block.replace("fi && fi->fib_nh[0].fib_nh_dev &&",
+                                      "fi && fib_info_num_path(fi) && fib_info_nhc(fi, 0) &&")
+                block = block.replace("fi->fib_nh[0].fib_nh_dev", "fib_info_nhc(fi, 0)->nhc_dev")
+                marker = marker.replace("fi->fib_nh[0].fib_nh_dev", "fib_info_nhc(fi, 0)->nhc_dev")
+        if func == "fib_dump_info":
+            block = block.replace("return 0;", "return (flags & NLM_F_MULTI) ? 0 : -ENETUNREACH;")
+            if intermediate is not None:
+                intermediate = intermediate.replace("return 0;", "return (flags & NLM_F_MULTI) ? 0 : -ENETUNREACH;")
+    if old != block:
+        migrate_hook(rel, func, old, block)
+    if intermediate is not None and intermediate != block:
+        migrate_hook(rel, func, intermediate, block)
+    return block, marker
+
+
 def inject_dev_ioctl() -> None:
     rel = "net/core/dev_ioctl.c"
     ensure_include(rel)
+    for function, old, new in (
+        ("dev_ifname", "vpnhide_should_hide_ifname(", "vpnhide_should_hide_ioctl_name("),
+        ("dev_ifconf", "vpnhide_should_hide_dev(dev)", "vpnhide_should_hide_ifconf(dev)"),
+        ("dev_ifsioc_locked", "vpnhide_should_hide_dev(dev)", "vpnhide_should_hide_ioctl(dev)"),
+    ):
+        migrate_hook(rel, function, old, new)
     text = read(rel)
     start, end = function_span(text, "dev_ifname")
     body = text[start:end]
-    if "vpnhide_should_hide_ifname" not in body:
+    if "vpnhide_should_hide_ioctl_name" not in body:
         old = "\treturn netdev_get_name(net, ifr->ifr_name, ifr->ifr_ifindex);"
         if old in body:
             declaration_at = text.find("{\n", start, end)
@@ -203,7 +267,7 @@ def inject_dev_ioctl() -> None:
             body = text[start:end]
             new = "\t_ret = netdev_get_name(net, ifr->ifr_name, ifr->ifr_ifindex);\n"
             new += "#ifdef CONFIG_VPNHIDE\n"
-            new += "\tif (_ret == 0 && vpnhide_should_hide_ifname(ifr->ifr_name))\n"
+            new += "\tif (_ret == 0 && vpnhide_should_hide_ioctl_name(ifr->ifr_name))\n"
             new += "\t\treturn -ENODEV;\n"
             new += "#endif\n"
             new += "\treturn _ret;"
@@ -213,7 +277,7 @@ def inject_dev_ioctl() -> None:
             # following line before copying the ifreq back to userspace.
             old = "\terror = netdev_get_name(net, ifr.ifr_name, ifr.ifr_ifindex);"
             new = old + "\n#ifdef CONFIG_VPNHIDE\n"
-            new += "\tif (!error && vpnhide_should_hide_ifname(ifr.ifr_name))\n"
+            new += "\tif (!error && vpnhide_should_hide_ioctl_name(ifr.ifr_name))\n"
             new += "\t\treturn -ENODEV;\n"
             new += "#endif"
             if body.count(old) != 1:
@@ -226,7 +290,7 @@ def inject_dev_ioctl() -> None:
     text = read(rel)
     start, end = function_span(text, "dev_ifconf")
     body = text[start:end]
-    marker = "vpnhide_should_hide_dev(dev)"
+    marker = "vpnhide_should_hide_ifconf(dev)"
     if marker not in body:
         anchor = "for_each_netdev(net, dev) {"
         if body.count(anchor) != 1:
@@ -240,16 +304,19 @@ def inject_dev_ioctl() -> None:
         first_line = tail[leading:first_line_end] if first_line_end >= 0 else tail[leading:]
         if "int done;" in first_line:
             insert_at += first_line_end + 1
-        hook = "\n#ifdef CONFIG_VPNHIDE\n\t\tif (vpnhide_should_hide_dev(dev))\n\t\t\tcontinue;\n#endif\n"
+        hook = "\n#ifdef CONFIG_VPNHIDE\n\t\tif (vpnhide_should_hide_ifconf(dev))\n\t\t\tcontinue;\n#endif\n"
         write(rel, text[:insert_at] + hook + text[insert_at:])
     insert_in_function(
         rel, "dev_ifsioc_locked", "\tswitch (cmd) {",
-        "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_should_hide_dev(dev))\n\t\treturn -ENODEV;\n#endif\n\n",
-        marker="vpnhide_should_hide_dev(dev)",
+        "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_should_hide_ioctl(dev))\n\t\treturn -ENODEV;\n#endif\n\n",
+        marker="vpnhide_should_hide_ioctl(dev)",
     )
 
 
 def inject_filters() -> None:
+    migrate_hook("net/sched/sch_api.c", "tc_fill_qdisc",
+                 "if (vpnhide_should_hide_dev(qdisc_dev(q)))\n\t\tgoto out_nlmsg_trim;",
+                 "if (vpnhide_should_hide_qdisc(qdisc_dev(q)))\n\t\treturn 0;")
     specs = [
         ("net/core/fib_rules.c", "fib_nl_fill_rule", "\tnlh = nlmsg_put(",
          "#ifdef CONFIG_VPNHIDE\n"
@@ -301,12 +368,13 @@ def inject_filters() -> None:
          "\t}\n"
          "#endif\n", "vpnhide_should_hide_dev(_dev)"),
         ("net/sched/sch_api.c", "tc_fill_qdisc", "\tnlh = nlmsg_put(",
-         "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_should_hide_dev(qdisc_dev(q)))\n\t\tgoto out_nlmsg_trim;\n#endif\n",
-         "vpnhide_should_hide_dev(qdisc_dev(q))"),
+         "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_should_hide_qdisc(qdisc_dev(q)))\n\t\treturn 0;\n#endif\n",
+         "vpnhide_should_hide_qdisc(qdisc_dev(q))"),
     ]
     for spec in specs:
         rel, func, anchor, block, marker, *after = spec
         ensure_include(rel)
+        block, marker = adjust_filter(rel, func, block, marker)
         insert_in_function(rel, func, anchor, block, marker=marker,
                            before=not bool(after and after[0]))
 
@@ -314,14 +382,18 @@ def inject_filters() -> None:
 def inject_address_paths() -> None:
     rel = "net/ipv4/devinet.c"
     ensure_include(rel)
+    migrate_hook(rel, "inet_fill_ifaddr", "vpnhide_should_hide_dev(ifa->ifa_dev->dev)",
+                 "vpnhide_should_hide_dev_hook(ifa->ifa_dev->dev, VPNHIDE_HOOK_INET_FILL)")
+    migrate_hook(rel, "devinet_ioctl", "vpnhide_should_hide_dev(dev)",
+                 "vpnhide_should_hide_ioctl(dev)")
     insert_in_function(
         rel, "devinet_ioctl", "\tif (!dev)\n\t\tgoto done;",
         "\n#ifdef CONFIG_VPNHIDE\n"
-        "\tif (vpnhide_should_hide_dev(dev)) {\n"
+        "\tif (vpnhide_should_hide_ioctl(dev)) {\n"
         "\t\tret = -ENODEV;\n"
         "\t\tgoto done;\n"
         "\t}\n"
-        "#endif\n\n", before=False, marker="vpnhide_should_hide_dev(dev)",
+        "#endif\n\n", before=False, marker="vpnhide_should_hide_ioctl(dev)",
     )
     insert_in_function(
         rel, "inet_select_addr", "\t\tif (l3mdev_master_ifindex_rcu(dev)",
@@ -332,13 +404,17 @@ def inject_address_paths() -> None:
         rel, "inet_fill_ifaddr", "\tnlh = nlmsg_put(",
         "#ifdef CONFIG_VPNHIDE\n"
         "\tif (ifa->ifa_dev && ifa->ifa_dev->dev &&\n"
-        "\t    vpnhide_should_hide_dev(ifa->ifa_dev->dev))\n"
+        "\t    vpnhide_should_hide_dev_hook(ifa->ifa_dev->dev, VPNHIDE_HOOK_INET_FILL))\n"
         "\t\treturn 0;\n"
-        "#endif\n", marker="vpnhide_should_hide_dev(ifa->ifa_dev->dev)",
+        "#endif\n", marker="vpnhide_should_hide_dev_hook(ifa->ifa_dev->dev, VPNHIDE_HOOK_INET_FILL)",
     )
 
     rel = "net/ipv6/addrconf.c"
     ensure_include(rel)
+    migrate_hook(rel, "if6_seq_show", "vpnhide_should_hide_dev(ifp->idev->dev)",
+                 "vpnhide_should_hide_dev_hook(ifp->idev->dev, VPNHIDE_HOOK_IF6_SEQ)")
+    migrate_hook(rel, "inet6_fill_ifaddr", "vpnhide_should_hide_dev(ifa->idev->dev)",
+                 "vpnhide_should_hide_dev_hook(ifa->idev->dev, VPNHIDE_HOOK_INET6_FILL)")
     insert_in_function(
         rel, "ipv6_dev_get_saddr", "\t\t/* only consider addresses on devices",
         "#ifdef CONFIG_VPNHIDE\n\t\tif (vpnhide_should_hide_dev(dev))\n\t\t\tcontinue;\n#endif\n\n",
@@ -348,17 +424,17 @@ def inject_address_paths() -> None:
         rel, "if6_seq_show", "\tseq_printf(",
         "#ifdef CONFIG_VPNHIDE\n"
         "\tif (ifp->idev && ifp->idev->dev &&\n"
-        "\t    vpnhide_should_hide_dev(ifp->idev->dev))\n"
+        "\t    vpnhide_should_hide_dev_hook(ifp->idev->dev, VPNHIDE_HOOK_IF6_SEQ))\n"
         "\t\treturn 0;\n"
-        "#endif\n", marker="vpnhide_should_hide_dev(ifp->idev->dev)",
+        "#endif\n", marker="vpnhide_should_hide_dev_hook(ifp->idev->dev, VPNHIDE_HOOK_IF6_SEQ)",
     )
     insert_in_function(
         rel, "inet6_fill_ifaddr", "\tnlh = nlmsg_put(",
         "#ifdef CONFIG_VPNHIDE\n"
         "\tif (ifa->idev && ifa->idev->dev &&\n"
-        "\t    unlikely(vpnhide_should_hide_dev(ifa->idev->dev)))\n"
+        "\t    unlikely(vpnhide_should_hide_dev_hook(ifa->idev->dev, VPNHIDE_HOOK_INET6_FILL)))\n"
         "\t\treturn 0;\n"
-        "#endif\n", marker="vpnhide_should_hide_dev(ifa->idev->dev)",
+        "#endif\n", marker="vpnhide_should_hide_dev_hook(ifa->idev->dev, VPNHIDE_HOOK_INET6_FILL)",
     )
 
 
@@ -389,6 +465,44 @@ def inject_socket_adjacent() -> None:
         "\t\tint _r = vpnhide_inet6_bind_ll(sk, uaddr, addr_len);\n"
         "\t\tif (_r)\n\t\t\treturn _r;\n"
         "\t}\n#endif\n\n", marker="vpnhide_inet6_bind_ll",
+    )
+
+
+def inject_point_route() -> None:
+    rel = "net/ipv4/route.c"
+    ensure_include(rel)
+    text = read(rel)
+    start, end = function_span(text, "inet_rtm_getroute")
+    body = text[start:end]
+    header = body[:body.index("{")]
+    extra = ", extack" if "extack" in header else ""
+    insert_at_compatible_anchor(
+        rel, "inet_rtm_getroute",
+        ("\terr = inet_rtm_valid_getroute_req(", "\terr = nlmsg_parse("),
+        "#ifdef CONFIG_VPNHIDE\n"
+        "\t{\n\t\tstruct sk_buff *_vh_copy = vpnhide_rewrite_getroute(in_skb, nlh);\n"
+        "\t\tif (_vh_copy) {\n"
+        f"\t\t\tint _vh_ret = inet_rtm_getroute(_vh_copy, (struct nlmsghdr *)_vh_copy->data{extra});\n"
+        "\t\t\t_vh_copy->sk = NULL;\n\t\t\tkfree_skb(_vh_copy);\n\t\t\treturn _vh_ret;\n"
+        "\t\t}\n\t}\n#endif\n",
+        marker="vpnhide_rewrite_getroute(in_skb, nlh)",
+    )
+    insert_in_function(
+        rel, "inet_rtm_getroute", "\terr = rtnl_unicast(skb, net,",
+        "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_hidden_route_reply(skb)) {\n"
+        "\t\tkfree_skb(skb);\n\t\treturn -ENETUNREACH;\n\t}\n#endif\n",
+        marker="vpnhide_hidden_route_reply(skb)",
+    )
+
+
+def inject_socket_bind_index() -> None:
+    rel = "net/core/sock.c"
+    ensure_include(rel)
+    insert_at_compatible_anchor(
+        rel, "sock_bindtoindex_locked",
+        ("\tWRITE_ONCE(sk->sk_bound_dev_if, ifindex);", "\tsk->sk_bound_dev_if = ifindex;"),
+        "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_deny_bind_index(sk, ifindex))\n\t\treturn -ENODEV;\n#endif\n",
+        "vpnhide_deny_bind_index(sk, ifindex)",
     )
 
 
@@ -438,6 +552,8 @@ def main() -> int:
         inject_filters()
         inject_address_paths()
         inject_socket_adjacent()
+        inject_point_route()
+        inject_socket_bind_index()
         inject_socket()
         inject_cmsg()
     except InjectError as exc:

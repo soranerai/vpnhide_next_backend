@@ -3,6 +3,7 @@
  * vpnhide — socket hooks
  */
 
+#include <linux/version.h>
 #include <linux/net.h>
 #include <linux/socket.h>
 #include <linux/in.h>
@@ -14,18 +15,15 @@
 #include <linux/netdevice.h>
 #include <net/sock.h>
 #include <net/inet_sock.h>
+#include <linux/inetdevice.h>
+#include <net/addrconf.h>
 #include <net/ipv6.h>
 #include <net/tcp.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#include <net/mptcp.h>
+#endif
 
 #include "vpnhide.h"
-
-/*
- * Internal socket marker: set on sockets where we have already intercepted
- * IP_MTU_DISCOVER or UDP_SEGMENT to indicate this is a diagnostic probe.
- * The UDP rate-limiter skips these sockets to avoid dropping probe sends.
- * BIT(31) is unused by normal routing; we preserve it across SO_MARK resets.
- */
-#define VH_SK_PROBE_MARK  BIT(31)
 
 /* ------------------------------------------------------------------ */
 /* setsockopt — called BEFORE the real handler                         */
@@ -37,7 +35,6 @@
 int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 				    VPNHIDE_SOCKPTR_T optval, unsigned int optlen)
 {
-	struct sock *sk;
 	uid_t uid;
 
 	if (!sock || !sock->sk)
@@ -49,10 +46,9 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 	if (!is_target_uid_val(uid))
 		return 0;
 
-	sk = sock->sk;
-
 	if (level == SOL_SOCKET) {
 		switch (optname) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
 		case SO_BINDTODEVICE: {
 			char devname[IFNAMSIZ] = {};
 
@@ -82,18 +78,9 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 			}
 			break;
 		}
-		case SO_MARK: {
-			/* Force mark to 0 — prevents routing via VPN table.
-			 * Preserve VH_SK_PROBE_MARK (bit 31): it is our internal
-			 * flag, never a real routing mark. */
-			u32 probe_bit = sk->sk_mark & VH_SK_PROBE_MARK;
-			if (sk->sk_mark != probe_bit) {
-				sk->sk_mark = probe_bit;
-				record_kmod_intercept(uid, HOOK_SETSOCKOPT);
-			}
-			/* swallow the setsockopt normally — just pre-zero */
-			break;
-		}
+
+#endif
+
 		case SO_TIMESTAMPING: {
 			u32 flags = 0;
 
@@ -110,53 +97,31 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 			break;
 		}
 		}
-	} else if (level == SOL_IP) {
-		if (optname == IP_MTU_DISCOVER) {
-			/* inet_sk() is only valid for IPv4 inet sockets.  The hook
-			 * runs before the normal protocol handler, so do the family
-			 * and ABI validation here instead of relying on it. */
-			if (sk->sk_family != AF_INET || optlen != sizeof(int))
-				return 0;
-			/* Force PMTUDISC_DONT; set directly on sk, skip real handler.
-			 * Mark socket as a probe so the UDP rate-limiter won't drop
-			 * the subsequent test send (check_udp_pmtu). */
-			inet_sk(sk)->pmtudisc = IP_PMTUDISC_DONT;
-			sk->sk_mark |= VH_SK_PROBE_MARK;
-			record_kmod_intercept(uid, HOOK_SETSOCKOPT);
-			return 1;
-		}
-	} else if (level == SOL_IPV6) {
-		if (optname == IPV6_MTU_DISCOVER) {
-			if (sk->sk_family != AF_INET6 || optlen != sizeof(int))
-				return 0;
-			inet6_sk(sk)->pmtudisc = IPV6_PMTUDISC_DONT;
-			sk->sk_mark |= VH_SK_PROBE_MARK;
-			record_kmod_intercept(uid, HOOK_SETSOCKOPT);
-			return 1;
-		}
 	}
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
-	else if (level == SOL_UDP) {
-		if (optname == UDP_SEGMENT) {
-			/* udp_sk() is not a generic struct sock cast. */
-			if (sk->sk_protocol != IPPROTO_UDP ||
-			    sk->sk_type != SOCK_DGRAM ||
-			    optlen != sizeof(int))
-				return 0;
-			/* Zero gso_size directly; skip the real handler so it
-			 * cannot restore the user-supplied non-zero value.
-			 * Mark socket as a probe so the rate-limiter won't drop
-			 * the subsequent large test send (check_gso_asymmetry). */
-			udp_sk(sk)->gso_size = 0;
-			sk->sk_mark |= VH_SK_PROBE_MARK;
-			record_kmod_intercept(uid, HOOK_SETSOCKOPT);
-			return 1;
-		}
-	}
-#endif
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(vpnhide_setsockopt_sock);
+
+/* Called where the kernel has already copied and resolved the bind request. */
+bool vpnhide_deny_bind_index(struct sock *sk, int ifindex)
+{
+	struct net_device *dev;
+	bool deny;
+	uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+	if (!sk || ifindex <= 0 || !is_hook_active(HOOK_SETSOCKOPT, uid) ||
+	    !is_target_uid_val(uid))
+		return false;
+	rcu_read_lock();
+	dev = dev_get_by_index_rcu(sock_net(sk), ifindex);
+	deny = !dev || is_active_vpn_ifname(dev->name);
+	rcu_read_unlock();
+	if (deny)
+		record_kmod_intercept(uid, HOOK_SETSOCKOPT);
+	return deny;
+}
+EXPORT_SYMBOL_GPL(vpnhide_deny_bind_index);
 
 /* ------------------------------------------------------------------ */
 /* getsockopt — called AFTER the real handler with the result buffer   */
@@ -188,97 +153,75 @@ void vpnhide_getsockopt_post(struct socket *sock, int level, int optname,
 	if (level == SOL_SOCKET) {
 		switch (optname) {
 		case SO_BINDTODEVICE: {
-			/* Return empty string — pretend socket is unbound */
-			char empty = 0;
-
-			if (put_user(1, optlen))
+			int index = READ_ONCE(sk->sk_bound_dev_if);
+			if (index <= 0 || !is_active_vpn_ifindex(index))
+				break;
+			if (len > 0 && clear_user(optval, min_t(int, len, IFNAMSIZ)))
 				return;
-			put_user(empty, optval);
-			record_kmod_intercept(uid, HOOK_GETSOCKOPT);
-			break;
-		}
-		case SO_BINDTOIFINDEX: {
-			int zero = 0;
-
-			if (len >= (int)sizeof(zero)) {
-				if (!copy_to_user(optval, &zero, sizeof(zero)))
-					record_kmod_intercept(uid, HOOK_GETSOCKOPT);
-			}
-			break;
-		}
-		}
-	} else if (level == SOL_IP) {
-		switch (optname) {
-		case IP_MTU: {
-			int mtu = sip.ipv4_mtu ? sip.ipv4_mtu : 1500;
-
-			if (len >= (int)sizeof(mtu)) {
-				if (!copy_to_user(optval, &mtu, sizeof(mtu)))
-					record_kmod_intercept(uid, HOOK_GETSOCKOPT);
-			}
-			break;
-		}
-		case IP_MTU_DISCOVER: {
-			int val = IP_PMTUDISC_DONT;
-
-			if (len >= (int)sizeof(val)) {
-				if (!copy_to_user(optval, &val, sizeof(val)))
-					record_kmod_intercept(uid, HOOK_GETSOCKOPT);
-			}
-			break;
-		}
-		}
-	} else if (level == SOL_IPV6) {
-		if (optname == IPV6_MTU) {
-			int mtu = sip.ipv6_mtu ? sip.ipv6_mtu : 1500;
-
-			if (len >= (int)sizeof(mtu)) {
-				if (!copy_to_user(optval, &mtu, sizeof(mtu)))
-					record_kmod_intercept(uid, HOOK_GETSOCKOPT);
-			}
-		}
-	} else if (level == SOL_TCP) {
-		switch (optname) {
-		case TCP_MAXSEG: {
-			int mtu = sk->sk_family == AF_INET6
-					? (sip.ipv6_mtu ? sip.ipv6_mtu : 1500)
-					: (sip.ipv4_mtu ? sip.ipv4_mtu : 1500);
-			int header_len = sk->sk_family == AF_INET6 ? 60 : 40;
-			int mss = mtu > header_len ? mtu - header_len : 1460;
-
-			if (len >= (int)sizeof(mss)) {
-				if (!copy_to_user(optval, &mss, sizeof(mss)))
-					record_kmod_intercept(uid, HOOK_GETSOCKOPT);
-			}
-			break;
-		}
-		case TCP_INFO: {
-			struct tcp_info info;
-			/* lib.rs passes a partial TcpInfoMss (24 bytes) — only require
-			 * enough buffer to reach tcpi_rcv_mss, not the full tcp_info. */
-			int need = offsetof(struct tcp_info, tcpi_rcv_mss) +
-				   (int)sizeof(u32);
-
-			if (len < need)
-				break;
-			if (copy_from_user(&info, optval,
-					   min_t(int, len, (int)sizeof(info))))
-				break;
-			{
-				int mtu = sk->sk_family == AF_INET6
-						? (sip.ipv6_mtu ? sip.ipv6_mtu : 1500)
-						: (sip.ipv4_mtu ? sip.ipv4_mtu : 1500);
-				int header_len = sk->sk_family == AF_INET6 ? 60 : 40;
-				u32 mss = mtu > header_len ? mtu - header_len : 1460;
-
-				info.tcpi_snd_mss = mss;
-				info.tcpi_rcv_mss = mss;
-			}
-			if (!copy_to_user(optval, &info,
-					  min_t(int, len, (int)sizeof(info))))
+			if (!put_user(0, optlen))
 				record_kmod_intercept(uid, HOOK_GETSOCKOPT);
 			break;
 		}
+		case SO_BINDTOIFINDEX: {
+			int index = READ_ONCE(sk->sk_bound_dev_if), zero = 0;
+			if (index > 0 && is_active_vpn_ifindex(index) &&
+			    len >= (int)sizeof(zero) &&
+			    !copy_to_user(optval, &zero, sizeof(zero)))
+				record_kmod_intercept(uid, HOOK_GETSOCKOPT);
+			break;
+		}
+		}
+	} else if ((level == SOL_IP && optname == IP_MTU) ||
+		   (level == SOL_IPV6 && optname == IPV6_MTU) ||
+		   (level == SOL_TCP && (optname == TCP_INFO || optname == TCP_MAXSEG))) {
+		struct dst_entry *dst;
+		bool hidden = false;
+		int mtu, mss = 0;
+		size_t offset = 0, count;
+
+		mtu = sk->sk_family == AF_INET6 ? sip.ipv6_mtu : sip.ipv4_mtu;
+		if (!mtu || len <= 0 ||
+		    (sk->sk_family != AF_INET && sk->sk_family != AF_INET6))
+			return;
+		lock_sock(sk);
+		dst = sk_dst_get(sk);
+		if (dst) {
+			hidden = dst->dev && is_active_vpn_ifindex(dst->dev->ifindex);
+			dst_release(dst);
+		}
+		if (hidden && level == SOL_TCP && sk->sk_type == SOCK_STREAM &&
+		    sk->sk_protocol == IPPROTO_TCP &&
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+		    !sk_is_mptcp(sk) &&
+#endif
+		    sk->sk_state != TCP_CLOSE && sk->sk_state != TCP_LISTEN) {
+			struct tcp_sock *tp = tcp_sk(sk);
+			struct inet_connection_sock *icsk = inet_csk(sk);
+			mss = tcp_bound_to_half_wnd(tp, tcp_mtu_to_mss(sk, mtu));
+			if (icsk->icsk_mtup.enabled)
+				mss = min(mss, tcp_mtu_to_mss(sk, icsk->icsk_mtup.search_low));
+		}
+		release_sock(sk);
+		if (!hidden)
+			return;
+		if (level == SOL_TCP) {
+			if (mss <= 0)
+				return;
+			if (optname == TCP_INFO) {
+				offset = offsetof(struct tcp_info, tcpi_pmtu);
+				if ((size_t)len > offset) {
+					count = min_t(size_t, sizeof(mtu), (size_t)len - offset);
+					if (copy_to_user(optval + offset, &mtu, count))
+						return;
+				}
+				offset = offsetof(struct tcp_info, tcpi_snd_mss);
+			}
+			mtu = mss;
+		}
+		if ((size_t)len > offset) {
+			count = min_t(size_t, sizeof(mtu), (size_t)len - offset);
+			if (!copy_to_user(optval + offset, &mtu, count))
+				record_kmod_intercept(uid, HOOK_GETSOCKOPT);
 		}
 	}
 }
@@ -492,6 +435,63 @@ EXPORT_SYMBOL_GPL(vpnhide_listen_post);
 /* Called AFTER inet_getname / inet6_getname fills uaddr.              */
 /* ------------------------------------------------------------------ */
 
+static bool vpnhide_hidden_ipv4(struct net *net, __be32 address)
+{
+	struct net_device *dev;
+	struct in_device *in_dev;
+	struct in_ifaddr *ifa;
+	bool found = false;
+	if (!net || !address)
+		return false;
+	rcu_read_lock();
+	for_each_netdev_rcu(net, dev) {
+		if (!is_active_vpn_ifindex(dev->ifindex))
+			continue;
+		in_dev = __in_dev_get_rcu(dev);
+		if (!in_dev)
+			continue;
+		for (ifa = rcu_dereference(in_dev->ifa_list); ifa;
+		     ifa = rcu_dereference(ifa->ifa_next)) {
+			if (ifa->ifa_local == address) {
+				found = true;
+				goto out4;
+			}
+		}
+	}
+out4:
+	rcu_read_unlock();
+	return found;
+}
+
+static bool vpnhide_hidden_ipv6(struct net *net, const struct in6_addr *address)
+{
+	struct net_device *dev;
+	struct inet6_dev *in6_dev;
+	struct inet6_ifaddr *ifa;
+	bool found = false;
+	if (!net || !address)
+		return false;
+	if (ipv6_addr_v4mapped(address))
+		return vpnhide_hidden_ipv4(net, address->s6_addr32[3]);
+	rcu_read_lock();
+	for_each_netdev_rcu(net, dev) {
+		if (!is_active_vpn_ifindex(dev->ifindex))
+			continue;
+		in6_dev = __in6_dev_get(dev);
+		if (!in6_dev)
+			continue;
+		list_for_each_entry_rcu(ifa, &in6_dev->addr_list, if_list) {
+			if (ipv6_addr_equal(&ifa->addr, address)) {
+				found = true;
+				goto out6;
+			}
+		}
+	}
+out6:
+	rcu_read_unlock();
+	return found;
+}
+
 void vpnhide_getname_post(struct socket *sock, struct sockaddr *addr, int peer)
 {
 	struct vpnhide_spoof_ip sip;
@@ -508,11 +508,14 @@ void vpnhide_getname_post(struct socket *sock, struct sockaddr *addr, int peer)
 	if (!is_target_uid_val(uid))
 		return;
 
-	/* Don't spoof sockets explicitly bound to a non-VPN interface —
-	 * that would replace a valid physical IP with a VPN IP and expose
-	 * the spoofing to the test. */
-	if (sock->sk && sock->sk->sk_bound_dev_if &&
-	    !is_active_vpn_ifindex((u32)sock->sk->sk_bound_dev_if))
+
+	if (!sock || !sock->sk || !addr)
+		return;
+	if (addr->sa_family == AF_INET &&
+	    !vpnhide_hidden_ipv4(sock_net(sock->sk), ((struct sockaddr_in *)addr)->sin_addr.s_addr))
+		return;
+	if (addr->sa_family == AF_INET6 &&
+	    !vpnhide_hidden_ipv6(sock_net(sock->sk), &((struct sockaddr_in6 *)addr)->sin6_addr))
 		return;
 
 	get_spoof_ip(&sip);
@@ -540,7 +543,9 @@ void vpnhide_getname_post(struct socket *sock, struct sockaddr *addr, int peer)
 		if (ipv6_addr_any(&sin6->sin6_addr) ||
 		    ipv6_addr_loopback(&sin6->sin6_addr))
 			return;
-		if (sip.has_ipv6 &&
+		if (ipv6_addr_v4mapped(&sin6->sin6_addr)) {
+			sin6->sin6_addr.s6_addr32[3] = sip.has_ipv4 ? sip.ipv4_addr : 0;
+		} else if (sip.has_ipv6 &&
 		    !ipv6_addr_any((struct in6_addr *)sip.ipv6_addr)) {
 			memcpy(&sin6->sin6_addr, sip.ipv6_addr, 16);
 		} else {
@@ -746,12 +751,6 @@ bool vpnhide_udp_sendmsg(struct sock *sk)
 	if (!(vpnhide_active_hooks_mask() & BIT(HOOK_UDP_SENDMSG)))
 		return false;
 
-	/* Probe sockets (IP_MTU_DISCOVER / UDP_SEGMENT intercepted) must not
-	 * be rate-limited: dropping their test send would cause check_udp_pmtu
-	 * to return "check error" and check_gso_asymmetry to return "VPN
-	 * detected" even when all other hooks are working correctly. */
-	if (READ_ONCE(sk->sk_mark) & VH_SK_PROBE_MARK)
-		return false;
 
 	uid = from_kuid(&init_user_ns, current_uid());
 
