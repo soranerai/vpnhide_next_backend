@@ -211,6 +211,13 @@ jobs:
       fail-fast: false
       matrix:
         kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
           - android17-6.18
     container:
       image: ghcr.io/soranerai/vpnhide_next/ddk-qemu:${{ matrix.kmi }}
@@ -241,7 +248,7 @@ jobs:
           export PATH="$CLANG_BIN:$PATH"
           KSRC="$VPNHIDE_QEMU_KSRC"
 
-          bash kpatch/scripts/apply.sh "$KSRC" android17-6.18
+          bash kpatch/scripts/apply.sh "$KSRC" "$KMI"
           cd "$KSRC"
           sed -i '/CONFIG_VPNHIDE/d' .config
           echo 'CONFIG_VPNHIDE=y' >> .config
@@ -257,12 +264,41 @@ jobs:
           VPNHIDE_DAEMON_BIN="$GITHUB_WORKSPACE/kmod/vpnhide-daemon-host" \
             "$GITHUB_WORKSPACE/kpatch/test/run.sh" "$KMI"
 
+  kpatch-qemu-legacy:
+    name: Kpatch QEMU runtime test (${{ matrix.kmi }})
+    needs: build-host
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi: [upstream-4.9, upstream-4.14, upstream-4.19, android12-5.4]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download ctl/daemon host binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: vpnhide-host-binaries
+          path: kmod
+      - name: Install QEMU dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm cpio
+      - name: Build kernel and run QEMU test
+        env:
+          KMI: ${{ matrix.kmi }}
+          VPNHIDE_CONTAINER_RUNTIME: docker
+          VPNHIDE_BUILD_JOBS: '4'
+          VPNHIDE_BUILD_MEMORY: 6g
+        run: |
+          set -euo pipefail
+          chmod +x kmod/vpnhide-ctl-host kmod/vpnhide-daemon-host
+          kpatch/test/build-kernel.sh "$KMI"
+          kpatch/test/run.sh "$KMI"
+
   release:
     name: Create GitHub Release
     # A release is immutable between tags. Branch pushes still run the build
     # and runtime checks above, but must never overwrite a published release.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-host, build-bridge, build-kmod, kmod-qemu, kpatch-qemu]
+    needs: [build-host, build-bridge, build-kmod, kmod-qemu, kpatch-qemu, kpatch-qemu-legacy]
     runs-on: ubuntu-latest
     permissions:
       contents: write
