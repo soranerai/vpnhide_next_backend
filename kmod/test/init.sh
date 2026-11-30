@@ -117,8 +117,22 @@ ip link set vpn1 up 2>/dev/null
 ip addr add 10.10.0.1/24 dev vpn1 2>/dev/null
 ip -6 addr add fd00:10::1/64 dev vpn1 2>/dev/null
 ip rule add uidrange 115555-115555 table 199 2>/dev/null
+# Android-style fwmark rule referencing the hidden interface table.
+_vpn_index=$(cat /sys/class/net/vpn0/ifindex)
+ip rule add priority 13000 fwmark 0xc007a/0xcffff table $((1000 + _vpn_index)) 2>/dev/null || echo "FWMARK_FIXTURE=FAIL"
+_lo_index=$(cat /sys/class/net/lo/ifindex)
+ip rule add priority 13000 fwmark 0xc007b/0xcffff table $((1000 + _lo_index)) 2>/dev/null || echo "FWMARK_CONTROL_FIXTURE=FAIL"
+# Keep real IPv6 anycast memberships alive throughout the session tests.
+python3 -u -c 'import socket,struct,time
+s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+for name,addr in (("eth0","fd00:2::abcd"),("vpn0","fd00:9::abcd")):
+ s.setsockopt(socket.IPPROTO_IPV6,27,socket.inet_pton(socket.AF_INET6,addr)+struct.pack("=I",socket.if_nametoindex(name)))
+print("ANYCAST_FIXTURE=ready",flush=True)
+time.sleep(600)' >/tmp/anycast-fixture.log 2>&1 &
+ANYCAST_PID=$!
 # Give the daemon a moment to process the interface events and update active_vpns in the kernel
 sleep 3
+cat /tmp/anycast-fixture.log
 
 PASS=0
 FAIL=0
@@ -206,6 +220,23 @@ if [ -x /ifconf-compat ]; then
 else
     echo "ifconf_compat=SKIP (32-bit fixture unavailable)"
 fi
+
+# Regressions from the Table Probe session. These intentionally fail until
+# the corresponding leaks have been fixed; fixture/control errors fail too.
+python3 /session_findings_tests.py > /tmp/session_findings_res.log 2>&1
+_session_rc=$?
+cat /tmp/session_findings_res.log
+if [ "$_session_rc" -ne 0 ] || ! grep -q '^RESULT session_' /tmp/session_findings_res.log; then
+    echo "RESULT session_runner=FAIL (exit=$_session_rc)"
+    FAIL=$((FAIL + 1))
+fi
+while read -r line; do
+    case "$line" in
+        "RESULT "*=PASS*) PASS=$((PASS + 1)) ;;
+        "RESULT "*=FAIL*) FAIL=$((FAIL + 1)) ;;
+    esac
+done < /tmp/session_findings_res.log
+kill "$ANYCAST_PID" 2>/dev/null
 
 # --- end-to-end allowlist check --------------------------------------------
 apply_allowlist

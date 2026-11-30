@@ -1460,22 +1460,42 @@ def test_pmtu_discover():
 
 
 def test_gso_asymmetry():
-    """setsockopt UDP_SEGMENT=1200 must return 0 for target (silently accepted)."""
+    """Compare UDP_SEGMENT setup and send for root and the target UID."""
     print("\n--- gso_asymmetry checks ---")
+
+    def probe(address):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(SOL_UDP, UDP_SEGMENT, 1200)
+            s.connect((address, 53))
+            return s.send(bytes(10000))
+
+    def result(address):
+        try:
+            return ("sent", probe(address))
+        except OSError as e:
+            return ("error", e.errno)
+
+    try:
+        socket.if_nametoindex("vpntest")
+        addresses = ("8.8.8.8", "10.77.0.2")
+        root_results = {address: result(address) for address in addresses}
+        print("[gso_asymmetry] root:", root_results)
+    except (OSError, AssertionError) as e:
+        print("FAIL: gso_asymmetry fixture:", e)
+        return False
 
     pid = safe_fork()
     if pid == 0:
         try:
             os.setuid(115555)
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            # Must not raise — hook returns 0 silently
-            s.setsockopt(SOL_UDP, UDP_SEGMENT, 1200)
-            s.close()
-            print("[gso_asymmetry] Target: setsockopt UDP_SEGMENT returned 0")
+            target_results = {address: result(address) for address in addresses}
+            if target_results != root_results:
+                raise AssertionError(f"target={target_results}, root={root_results}")
+            print("[gso_asymmetry] target:", target_results)
             sys.exit(0)
-        except OSError as e:
+        except (OSError, AssertionError) as e:
             print(
-                f"FAIL: gso_asymmetry target: setsockopt raised errno={e.errno} ({e})"
+                f"FAIL: gso_asymmetry target: {e}"
             )
             sys.exit(1)
     else:

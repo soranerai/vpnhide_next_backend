@@ -1,11 +1,14 @@
 #include "vpnhide_kmod.h"
 #include <linux/compat.h>
+#include <linux/if_addrlabel.h>
+#include <linux/pkt_sched.h>
 
 /* --- dev_ioctl hook --- */
 
 struct dev_ioctl_data {
   unsigned int cmd;
   struct ifreq *kifr;
+  char input_name[IFNAMSIZ];
 };
 
 static int dev_ioctl_entry(struct kretprobe_instance *ri,
@@ -20,6 +23,11 @@ static int dev_ioctl_entry(struct kretprobe_instance *ri,
   data = (void *)ri->data;
   data->cmd = (unsigned int)regs->regs[1];
   data->kifr = (struct ifreq *)regs->regs[2];
+  memset(data->input_name, 0, sizeof(data->input_name));
+  if (data->kifr) {
+    memcpy(data->input_name, data->kifr->ifr_name, IFNAMSIZ);
+    data->input_name[IFNAMSIZ - 1] = '\0';
+  }
 
   vpnhide_dbg("dev_ioctl_entry: uid=%u cmd=0x%x\n",
               from_kuid(&init_user_ns, current_uid()), data->cmd);
@@ -29,15 +37,24 @@ static int dev_ioctl_entry(struct kretprobe_instance *ri,
 static int dev_ioctl_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
   struct dev_ioctl_data *data = (void *)ri->data;
   char name[IFNAMSIZ];
-
-  if (regs_return_value(regs) != 0)
+  char *alias;
+  int ret = (int)regs_return_value(regs);
+  if (ret != 0 && ret != -EADDRNOTAVAIL)
     return 0;
 
   if (!data->kifr)
     return 0;
 
-  memcpy(name, data->kifr->ifr_name, IFNAMSIZ);
+  /* SIOCGIFNAME supplies an index, not an input name. Other ioctls
+   * must match the original name even when the kernel returns an error. */
+  if (data->cmd == SIOCGIFNAME && ret == 0)
+    memcpy(name, data->kifr->ifr_name, IFNAMSIZ);
+  else
+    memcpy(name, data->input_name, IFNAMSIZ);
   name[IFNAMSIZ - 1] = '\0';
+  alias = strchr(name, ':');
+  if (alias)
+    *alias = '\0';
 
   if (is_active_vpn_ifname(name)) {
     vpnhide_dbg("dev_ioctl_ret: hiding iface=%s cmd=0x%x\n", name, data->cmd);
@@ -394,6 +411,324 @@ struct kretprobe inet_fill_krp = {
     .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
     .kp.symbol_name = "inet_fill_ifaddr",
 };
+
+/* Filter stats and netconf records for the same interfaces as link dumps.
+ * Point replies need an error: trimming them and reporting success would
+ * leave the requester waiting for a message that can never arrive. */
+struct vh_ifindex_fill_data {
+  struct sk_buff *skb;
+  unsigned int saved_len;
+  int missing_errno;
+};
+
+static int vh_ifindex_fill_entry(struct kretprobe_instance *ri,
+                                 struct pt_regs *regs, int kind) {
+  struct vh_ifindex_fill_data *data = (void *)ri->data;
+  struct net_device *dev;
+  int index;
+
+  if (!is_hook_active(HOOK_RTNL_FILL, from_kuid(&init_user_ns, current_uid())) ||
+      !is_target_uid())
+    return 1;
+  if (kind == 0) {
+    dev = (struct net_device *)regs->regs[1];
+    if (!dev)
+      return 1;
+    index = dev->ifindex;
+    data->missing_errno = ENODEV;
+  } else {
+    index = (int)regs->regs[1];
+    /* Older IPv4 netconf handlers return EINVAL for an unknown ifindex;
+     * current kernels return ENODEV. IPv6 returns EINVAL on both. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
+    data->missing_errno = EINVAL;
+#else
+    data->missing_errno = kind == 2 ? EINVAL : ENODEV;
+#endif
+  }
+  if (index <= 0 || !is_active_vpn_ifindex(index))
+    return 1;
+  data->skb = (struct sk_buff *)regs->regs[0];
+  data->saved_len = data->skb ? data->skb->len : 0;
+  return data->skb ? 0 : 1;
+}
+
+static int vh_ifindex_fill_ret(struct kretprobe_instance *ri,
+                               struct pt_regs *regs) {
+  struct vh_ifindex_fill_data *data = (void *)ri->data;
+  struct nlmsghdr hdr;
+  bool multipart;
+
+  if ((int)regs_return_value(regs) < 0 ||
+      data->skb->len < data->saved_len + sizeof(hdr) ||
+      skb_copy_bits(data->skb, data->saved_len, &hdr, sizeof(hdr)))
+    return 0;
+  multipart = !!(hdr.nlmsg_flags & NLM_F_MULTI);
+  skb_trim(data->skb, data->saved_len);
+  record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 1);
+  regs_set_return_value(regs, multipart ? 0 : -data->missing_errno);
+  return 0;
+}
+
+#define VH_IFINDEX_FILL_PROBE(var, symbol, kind) \
+static int var##_entry(struct kretprobe_instance *ri, struct pt_regs *regs) \
+{ return vh_ifindex_fill_entry(ri, regs, kind); } \
+struct kretprobe var = { \
+  .handler = vh_ifindex_fill_ret, .entry_handler = var##_entry, \
+  .data_size = sizeof(struct vh_ifindex_fill_data), \
+  .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE, .kp.symbol_name = symbol, \
+}
+VH_IFINDEX_FILL_PROBE(vh_stats_fill_krp, "rtnl_fill_statsinfo", 0);
+VH_IFINDEX_FILL_PROBE(vh_netconf4_fill_krp, "inet_netconf_fill_devconf", 1);
+VH_IFINDEX_FILL_PROBE(vh_netconf6_fill_krp, "inet6_netconf_fill_devconf", 2);
+
+/* IPv6 multicast and anycast records both carry an ifaddrmsg; inspect the
+ * serialized index so the probe does not depend on private address layouts. */
+static int vh_group_fill_entry(struct kretprobe_instance *ri,
+                               struct pt_regs *regs) {
+  struct vh_ifindex_fill_data *data = (void *)ri->data;
+
+  if (!is_hook_active(HOOK_INET6_FILL, from_kuid(&init_user_ns, current_uid())) ||
+      !is_target_uid())
+    return 1;
+  data->skb = (struct sk_buff *)regs->regs[0];
+  if (!data->skb)
+    return 1;
+  data->saved_len = data->skb->len;
+  return 0;
+}
+
+static int vh_group_fill_ret(struct kretprobe_instance *ri,
+                             struct pt_regs *regs) {
+  struct vh_ifindex_fill_data *data = (void *)ri->data;
+  struct { struct nlmsghdr hdr; struct ifaddrmsg addr; } msg;
+
+  if ((int)regs_return_value(regs) < 0 ||
+      data->skb->len < data->saved_len + sizeof(msg) ||
+      skb_copy_bits(data->skb, data->saved_len, &msg, sizeof(msg)) ||
+      msg.hdr.nlmsg_len < NLMSG_LENGTH(sizeof(msg.addr)) ||
+      !is_active_vpn_ifindex(msg.addr.ifa_index))
+    return 0;
+  skb_trim(data->skb, data->saved_len);
+  record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 1);
+  return 0;
+}
+
+#define VH_GROUP_FILL_PROBE(var, symbol) \
+struct kretprobe var = { \
+  .handler = vh_group_fill_ret, .entry_handler = vh_group_fill_entry, \
+  .data_size = sizeof(struct vh_ifindex_fill_data), \
+  .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE, .kp.symbol_name = symbol, \
+}
+VH_GROUP_FILL_PROBE(vh_multicast_fill_krp, "inet6_fill_ifmcaddr");
+VH_GROUP_FILL_PROBE(vh_anycast_fill_krp, "inet6_fill_ifacaddr");
+
+/* Some LTO kernels inline the individual group serializers. Their shared
+ * per-device dump still exists and appends all records for one interface. */
+static int vh_in6_dump_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+  struct vh_ifindex_fill_data *data = (void *)ri->data;
+  const struct inet6_dev *idev = (const struct inet6_dev *)regs->regs[0];
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+  if (!is_hook_active(HOOK_INET6_FILL, uid) || !is_target_uid_val(uid) ||
+      !idev || !idev->dev || !is_active_vpn_ifindex(idev->dev->ifindex))
+    return 1;
+  data->skb = (struct sk_buff *)regs->regs[1];
+  if (!data->skb)
+    return 1;
+  data->saved_len = data->skb->len;
+  return 0;
+}
+
+static int vh_in6_dump_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+  struct vh_ifindex_fill_data *data = (void *)ri->data;
+
+  if (data->skb->len > data->saved_len) {
+    skb_trim(data->skb, data->saved_len);
+    record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 1);
+  }
+  return 0;
+}
+
+struct kretprobe vh_in6_dump_krp = {
+  .handler = vh_in6_dump_ret, .entry_handler = vh_in6_dump_entry,
+  .data_size = sizeof(struct vh_ifindex_fill_data),
+  .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE, .kp.symbol_name = "in6_dump_addrs",
+};
+
+/* Reject point lookups before their handler can serialize a reply or change
+ * state. Dump requests and all write operations continue through the kernel. */
+static noinline int vh_point_missing_device(struct sk_buff *skb,
+                                             struct nlmsghdr *nlh,
+                                             struct netlink_ext_ack *extack)
+{
+  return -ENODEV;
+}
+
+static noinline int vh_point_missing_label(struct sk_buff *skb,
+                                            struct nlmsghdr *nlh,
+                                            struct netlink_ext_ack *extack)
+{
+  return -EINVAL;
+}
+
+typedef int (*vh_point_getaddr_fn)(struct sk_buff *, struct nlmsghdr *,
+                                    struct netlink_ext_ack *);
+static vh_point_getaddr_fn vh_original_getaddr6;
+
+static noinline __nocfi int vh_call_point_getaddr(struct sk_buff *skb,
+    struct nlmsghdr *nlh, struct netlink_ext_ack *extack)
+{
+  int ret = vh_original_getaddr6(skb, nlh, extack);
+  barrier();
+  return ret;
+}
+
+/* The IPv6 GETADDR lookup may ignore an absent index. Re-run it with an
+ * absent index to preserve the kernel's own lookup and validation semantics. */
+static noinline int vh_point_getaddr6(struct sk_buff *skb, struct nlmsghdr *nlh,
+                                     struct netlink_ext_ack *extack)
+{
+  unsigned int offset = (unsigned char *)nlh - skb->data;
+  struct sk_buff *copy = skb_copy(skb, GFP_KERNEL);
+  struct nlmsghdr *copy_nlh;
+  int ret;
+
+  if (!copy)
+    return -ENOMEM;
+  copy->sk = skb->sk;
+  copy_nlh = (struct nlmsghdr *)(copy->data + offset);
+  ((struct ifaddrmsg *)NLMSG_DATA(copy_nlh))->ifa_index = INT_MAX;
+  ret = vh_call_point_getaddr(copy, copy_nlh, extack);
+  copy->sk = NULL;
+  kfree_skb(copy);
+  return ret;
+}
+
+static bool vh_route_hidden_index(const struct nlmsghdr *nlh, bool ipv6)
+{
+  const struct rtmsg *rtm;
+  struct rtattr *a;
+  int remaining;
+
+  if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*rtm)))
+    return false;
+  rtm = NLMSG_DATA(nlh);
+  if (rtm->rtm_family != (ipv6 ? AF_INET6 : AF_INET))
+    return false;
+  remaining = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*rtm));
+  for (a = RTM_RTA(rtm); RTA_OK(a, remaining); a = RTA_NEXT(a, remaining)) {
+    u32 index;
+    int type = a->rta_type & NLA_TYPE_MASK;
+    if (type != RTA_IIF && (ipv6 || type != RTA_OIF))
+      continue;
+    if (RTA_PAYLOAD(a) != sizeof(index))
+      continue;
+    memcpy(&index, RTA_DATA(a), sizeof(index));
+    if (index && is_active_vpn_ifindex(index))
+      return true;
+  }
+  return false;
+}
+
+static int vh_point_index_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+  struct sk_buff *skb = (struct sk_buff *)regs->regs[0];
+  struct nlmsghdr *nlh = (struct nlmsghdr *)regs->regs[1];
+  unsigned int index;
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+  unsigned long nlh_offset;
+
+  if (within_module(regs->regs[30], THIS_MODULE) ||
+      !skb || !nlh || skb_is_nonlinear(skb) || !is_target_uid_val(uid) ||
+      !is_hook_active(HOOK_RTNL_FILL, uid) ||
+      (unsigned long)nlh < (unsigned long)skb->data)
+    return 0;
+  nlh_offset = (unsigned long)nlh - (unsigned long)skb->data;
+  if (nlh_offset > skb->len || skb->len - nlh_offset < sizeof(*nlh) ||
+      nlh->nlmsg_len > skb->len - nlh_offset || (nlh->nlmsg_flags & NLM_F_DUMP))
+    return 0;
+  switch (nlh->nlmsg_type) {
+  case RTM_GETADDR:
+    if (!vh_original_getaddr6 ||
+        nlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)) ||
+        ((struct ifaddrmsg *)NLMSG_DATA(nlh))->ifa_family != AF_INET6)
+      return 0;
+    index = ((struct ifaddrmsg *)NLMSG_DATA(nlh))->ifa_index;
+    if (!index || !is_active_vpn_ifindex(index))
+      return 0;
+    record_kmod_intercept(uid, 1);
+    instruction_pointer_set(regs, (unsigned long)vh_point_getaddr6);
+    return 1;
+  case RTM_GETROUTE:
+    if (!vh_route_hidden_index(nlh, true))
+      return 0;
+    record_kmod_intercept(uid, 1);
+    instruction_pointer_set(regs, (unsigned long)vh_point_missing_device);
+    return 1;
+  case RTM_GETADDRLABEL:
+    if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrlblmsg)))
+      return 0;
+    index = ((struct ifaddrlblmsg *)NLMSG_DATA(nlh))->ifal_index;
+    break;
+  case RTM_GETQDISC:
+  case RTM_GETTCLASS:
+  case RTM_GETTFILTER:
+    if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct tcmsg)))
+      return 0;
+    index = ((struct tcmsg *)NLMSG_DATA(nlh))->tcm_ifindex;
+    break;
+  default:
+    return 0;
+  }
+  if (!index || !is_active_vpn_ifindex(index))
+    return 0;
+  record_kmod_intercept(uid, 1);
+  instruction_pointer_set(regs, (unsigned long)(nlh->nlmsg_type == RTM_GETADDRLABEL ?
+                          vh_point_missing_label : vh_point_missing_device));
+  return 1;
+}
+
+static void vh_point_index_post(struct kprobe *kp, struct pt_regs *regs,
+                                unsigned long flags) { }
+
+static struct kprobe vh_point_index_probes[] = {
+  { .symbol_name = "inet6_rtm_getaddr", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "inet6_rtm_getroute", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "ip6addrlbl_get", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "tc_get_qdisc", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "tc_ctl_tclass", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "tc_get_tfilter", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "tc_ctl_tfilter", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+};
+static bool vh_point_index_registered[ARRAY_SIZE(vh_point_index_probes)];
+
+void register_point_index_probes(void)
+{
+  int i, ret;
+  for (i = 0; i < ARRAY_SIZE(vh_point_index_probes); i++) {
+    ret = register_kprobe(&vh_point_index_probes[i]);
+    if (!ret) {
+      vh_point_index_registered[i] = true;
+      if (!strcmp(vh_point_index_probes[i].symbol_name, "inet6_rtm_getaddr"))
+        vh_original_getaddr6 = (vh_point_getaddr_fn)vh_point_index_probes[i].addr;
+    } else
+      pr_warn(MODNAME ": point probe(%s) unavailable: %d\n",
+              vh_point_index_probes[i].symbol_name, ret);
+  }
+}
+
+void unregister_point_index_probes(void)
+{
+  int i;
+  for (i = 0; i < ARRAY_SIZE(vh_point_index_probes); i++)
+    if (vh_point_index_registered[i]) {
+      unregister_kprobe(&vh_point_index_probes[i]);
+      vh_point_index_registered[i] = false;
+    }
+}
 
 /* --- Routing seq show hooks --- */
 
@@ -962,6 +1297,13 @@ static int fib_rule_fill_entry(struct kretprobe_instance *ri,
     filter = true;
     vpnhide_dbg("fib_rule_fill_entry: hiding rule via VPN interface %s / %s\n",
                 rule->iifname, rule->oifname);
+  } else if (rule->pref == 13000 && rule->mark_mask == 0xcffff &&
+             (rule->mark & 0xc0000) == 0xc0000 && rule->table > 1000 &&
+             is_active_vpn_ifindex(rule->table - 1000)) {
+    /* Android netd's explicit-network fwmark rule uses this table scheme.
+     * Restrict the heuristic to that rule shape; table numbers alone have
+     * no portable relationship to interface indexes. */
+    filter = true;
   } else {
     uid_t start = from_kuid(&init_user_ns, rule->uid_range.start);
     uid_t end = from_kuid(&init_user_ns, rule->uid_range.end);
@@ -1118,28 +1460,57 @@ static noinline int vh_getroute(struct sk_buff *skb, struct nlmsghdr *nlh,
   struct nlmsghdr *copy_nlh;
   struct rtattr *oif;
   struct net *net;
-  int cover, ret;
-  bool hidden;
+  int cover, ret, remaining;
+  unsigned int offset;
+  bool hidden, have_dst = false;
   uid_t uid = from_kuid(&init_user_ns, current_uid());
 
   if (!skb || !skb->sk || !nlh || !vh_route_lookup ||
       !is_hook_active(HOOK_RT_FILL, uid) || !is_target_uid_val(uid))
     goto original;
+  /* Explicitly selected hidden interfaces must behave as absent, including
+   * requests that do not qualify for cover-route rewriting below. */
+  if (!skb_is_nonlinear(skb) && (unsigned long)nlh >= (unsigned long)skb->data &&
+      (unsigned long)nlh - (unsigned long)skb->data <= skb->len &&
+      skb->len - ((unsigned long)nlh - (unsigned long)skb->data) >= sizeof(*nlh) &&
+      nlh->nlmsg_len <= skb->len - ((unsigned long)nlh - (unsigned long)skb->data) &&
+      nlh->nlmsg_type == RTM_GETROUTE && !(nlh->nlmsg_flags & NLM_F_DUMP) &&
+      vh_route_hidden_index(nlh, false)) {
+    record_kmod_intercept(uid, 1);
+    return -ENODEV;
+  }
   cover = atomic_read(&global_cover_ifindex);
-  if (cover <= 0 || is_active_vpn_ifindex(cover) ||
-      (void *)nlh != (void *)skb->data || skb_is_nonlinear(skb) ||
+  if (cover <= 0 || is_active_vpn_ifindex(cover) || skb_is_nonlinear(skb) ||
+      (unsigned long)nlh < (unsigned long)skb->data)
+    goto original;
+  offset = (unsigned long)nlh - (unsigned long)skb->data;
+  if (offset > skb->len || skb->len - offset < sizeof(*nlh) ||
       nlh->nlmsg_type != RTM_GETROUTE || (nlh->nlmsg_flags & NLM_F_DUMP) ||
-      nlh->nlmsg_len != NLMSG_LENGTH(sizeof(struct rtmsg)) + RTA_LENGTH(sizeof(__be32)) ||
-      NLMSG_ALIGN(nlh->nlmsg_len) != skb->len)
+      nlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg)) ||
+      NLMSG_ALIGN(nlh->nlmsg_len) > skb->len - offset)
     goto original;
   rtm = NLMSG_DATA(nlh);
-  attr = RTM_RTA(rtm);
   if (rtm->rtm_family != AF_INET || rtm->rtm_dst_len != 32 ||
-      rtm->rtm_src_len || rtm->rtm_tos ||
-      (attr->rta_type & NLA_TYPE_MASK) != RTA_DST ||
-      attr->rta_len != RTA_LENGTH(sizeof(__be32)))
+      rtm->rtm_src_len || rtm->rtm_tos)
     goto original;
-  memcpy(&fl.daddr, RTA_DATA(attr), sizeof(fl.daddr));
+  remaining = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*rtm));
+  for (attr = RTM_RTA(rtm); RTA_OK(attr, remaining); attr = RTA_NEXT(attr, remaining)) {
+    __be32 value;
+    int type = attr->rta_type & NLA_TYPE_MASK;
+    if (RTA_PAYLOAD(attr) != sizeof(value))
+      goto original;
+    memcpy(&value, RTA_DATA(attr), sizeof(value));
+    if (type == RTA_DST) {
+      if (have_dst && value != fl.daddr)
+        goto original;
+      fl.daddr = value;
+      have_dst = true;
+    } else if (type != RTA_MARK || value != 0) {
+      goto original;
+    }
+  }
+  if (!have_dst || remaining)
+    goto original;
   fl.flowi4_uid = current_uid();
   fl.flowi4_proto = IPPROTO_UDP;
   net = sock_net(skb->sk);
@@ -1154,6 +1525,8 @@ static noinline int vh_getroute(struct sk_buff *skb, struct nlmsghdr *nlh,
   if (!copy)
     goto original;
   copy->sk = skb->sk;
+  skb_pull(copy, offset);
+  skb_trim(copy, NLMSG_ALIGN(nlh->nlmsg_len));
   copy_nlh = (struct nlmsghdr *)copy->data;
   oif = (struct rtattr *)skb_put(copy, RTA_SPACE(sizeof(u32)));
   oif->rta_type = RTA_OIF;

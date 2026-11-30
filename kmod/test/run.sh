@@ -59,6 +59,7 @@ cp "$KO" "$RFS/vpnhide_kmod.ko"
 cp "$CTL_BIN" "$RFS/vpnhide-ctl"
 cp "$DAEMON_BIN" "$RFS/vpnhide-daemon"
 cp "$HERE/vector_tests.py" "$RFS/vector_tests.py"
+cp "$HERE/session_findings_tests.py" "$RFS/session_findings_tests.py"
 if [ -f "$HERE/.cache/ifconf-compat" ]; then
     cp "$HERE/.cache/ifconf-compat" "$RFS/ifconf-compat"
     chmod +x "$RFS/ifconf-compat"

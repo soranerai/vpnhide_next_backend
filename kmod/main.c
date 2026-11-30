@@ -2265,6 +2265,12 @@ static struct kretprobe_reg probes[] = {
     {&fib_trie_krp, "fib_trie_seq_show", NULL, false, -1},
     {&tc_fill_qdisc_krp, "tc_fill_qdisc", NULL, false, -1},
     {&ipv6_route_krp, "ipv6_route_seq_show", NULL, false, -1},
+    {&vh_stats_fill_krp, "rtnl_fill_statsinfo", NULL, false, -1},
+    {&vh_netconf4_fill_krp, "inet_netconf_fill_devconf", NULL, false, -1},
+    {&vh_netconf6_fill_krp, "inet6_netconf_fill_devconf", NULL, false, -1},
+    {&vh_multicast_fill_krp, "inet6_fill_ifmcaddr", NULL, false, -1},
+    {&vh_anycast_fill_krp, "inet6_fill_ifacaddr", NULL, false, -1},
+    {&vh_in6_dump_krp, "in6_dump_addrs", NULL, false, -1},
 };
 
 static int __init vpnhide_init(void) {
@@ -2367,6 +2373,7 @@ static int __init vpnhide_init(void) {
     return ret;
   }
 
+  register_point_index_probes();
   enable_ifconf_redirect();
   enable_getroute_redirect();
   #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
@@ -2429,6 +2436,7 @@ static void __exit __maybe_unused vpnhide_exit(void) {
   struct eventfd_ctx *event_ctx;
   int i;
 
+  unregister_point_index_probes();
   unregister_kprobe(&rt_unicast_kp);
   rollback_ifconf_redirect();
   for (i = 0; i < ARRAY_SIZE(probes); i++) {

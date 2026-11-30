@@ -298,6 +298,157 @@ static noinline int vpnhide_sk_setsockopt(struct sock *sk, int level,
 }
 #endif
 
+/* Freeze interface selectors before passing them to IP's setsockopt
+ * handler. Returning an error after the call would leave socket state changed. */
+typedef int (*vh_ip_setsockopt_fn)(struct sock *, int, int, sockptr_t, unsigned int);
+static vh_ip_setsockopt_fn vh_original_ip_setsockopt;
+static vh_ip_setsockopt_fn vh_original_ipv6_setsockopt;
+static vh_ip_setsockopt_fn vh_original_udpv6_setsockopt;
+
+static noinline __nocfi int vh_call_ip_setsockopt(vh_ip_setsockopt_fn fn,
+    struct sock *sk, int level, int optname, sockptr_t optval, unsigned int optlen)
+{
+  int ret = fn(sk, level, optname, optval, optlen);
+  barrier();
+  return ret;
+}
+
+static noinline int vh_ip_setsockopt_common(vh_ip_setsockopt_fn original,
+    struct sock *sk, int level, int optname, sockptr_t optval, unsigned int optlen,
+    bool ipv6)
+{
+  union { struct ip_mreqn mreq; __be32 word; } snapshot = {};
+  unsigned int size;
+  int index, missing;
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+  if (!is_hook_active(HOOK_SETSOCKOPT, uid) || !is_target_uid_val(uid))
+    goto original_call;
+  if ((!ipv6 && level != IPPROTO_IP) || (ipv6 && level != IPPROTO_IPV6))
+    goto original_call;
+  if (ipv6 && optname == IPV6_2292PKTOPTIONS && optlen > 0 &&
+      optlen <= 64 * 1024 && !in_compat_syscall()) {
+    unsigned char *buf = kmalloc(optlen, GFP_KERNEL);
+    unsigned int pos = 0;
+    int ret;
+
+    if (!buf)
+      return -ENOMEM;
+    if (copy_from_sockptr(buf, optval, optlen)) {
+      kfree(buf);
+      return -EFAULT;
+    }
+    while (pos <= optlen && optlen - pos >= sizeof(struct cmsghdr)) {
+      struct cmsghdr hdr;
+      struct in6_pktinfo pkt;
+      size_t step;
+
+      memcpy(&hdr, buf + pos, sizeof(hdr));
+      if (hdr.cmsg_len < CMSG_LEN(0) || hdr.cmsg_len > optlen - pos)
+        break;
+      if (hdr.cmsg_level == IPPROTO_IPV6 &&
+          (hdr.cmsg_type == IPV6_PKTINFO || hdr.cmsg_type == IPV6_2292PKTINFO) &&
+          hdr.cmsg_len >= CMSG_LEN(sizeof(pkt))) {
+        memcpy(&pkt, buf + pos + CMSG_ALIGN(sizeof(hdr)), sizeof(pkt));
+        if (pkt.ipi6_ifindex && is_active_vpn_ifindex(pkt.ipi6_ifindex)) {
+          kfree(buf);
+          record_kmod_intercept(uid, 3);
+          return -ENODEV;
+        }
+      }
+      step = CMSG_ALIGN(hdr.cmsg_len);
+      if (step > optlen - pos)
+        break;
+      pos += step;
+    }
+    ret = vh_call_ip_setsockopt(original, sk, level, optname,
+                                KERNEL_SOCKPTR(buf), optlen);
+    kfree(buf);
+    return ret;
+  }
+  if (!ipv6 && optname == IP_MULTICAST_IF) {
+    if (optlen < sizeof(snapshot.mreq))
+      goto original_call;
+    size = sizeof(snapshot.mreq);
+    missing = EADDRNOTAVAIL;
+  } else if ((!ipv6 && optname == IP_UNICAST_IF) ||
+             (ipv6 && (optname == IPV6_MULTICAST_IF || optname == IPV6_UNICAST_IF))) {
+    if (optlen < sizeof(snapshot.word))
+      goto original_call;
+    size = sizeof(snapshot.word);
+    missing = ipv6 && optname == IPV6_MULTICAST_IF ? ENODEV : EADDRNOTAVAIL;
+  } else {
+    goto original_call;
+  }
+  if (copy_from_sockptr(&snapshot, optval, size))
+    return -EFAULT;
+  if (!ipv6 && optname == IP_MULTICAST_IF)
+    index = snapshot.mreq.imr_ifindex;
+  else if (ipv6 && optname == IPV6_MULTICAST_IF)
+    index = (__force int)snapshot.word;
+  else
+    index = ntohl(snapshot.word);
+  if (index > 0 && is_active_vpn_ifindex(index)) {
+    record_kmod_intercept(uid, 3);
+    return -missing;
+  }
+  /* The original handler reads no more than this for these options. */
+  optval = KERNEL_SOCKPTR(&snapshot);
+original_call:
+  return vh_call_ip_setsockopt(original, sk, level, optname, optval, optlen);
+}
+
+static noinline int vh_ip_setsockopt(struct sock *sk, int level, int optname,
+                                     sockptr_t optval, unsigned int optlen)
+{
+  return vh_ip_setsockopt_common(vh_original_ip_setsockopt, sk, level, optname,
+                                 optval, optlen, false);
+}
+
+static noinline int vh_ipv6_setsockopt(struct sock *sk, int level, int optname,
+                                       sockptr_t optval, unsigned int optlen)
+{
+  return vh_ip_setsockopt_common(vh_original_ipv6_setsockopt, sk, level, optname,
+                                 optval, optlen, true);
+}
+
+/* Older LTO kernels inline ipv6_setsockopt into the UDP protocol callback;
+ * intercept the callback itself to cover datagram sockets in that case. */
+static noinline int vh_udpv6_setsockopt(struct sock *sk, int level, int optname,
+                                        sockptr_t optval, unsigned int optlen)
+{
+  return vh_ip_setsockopt_common(vh_original_udpv6_setsockopt, sk, level,
+                                 optname, optval, optlen, true);
+}
+
+typedef int (*vh_inet6_bind_fn)(struct socket *, struct sockaddr *, int);
+static vh_inet6_bind_fn vh_original_inet6_bind;
+
+static noinline __nocfi int vh_call_inet6_bind(struct socket *sock,
+                                               struct sockaddr *addr, int len)
+{
+  int ret = vh_original_inet6_bind(sock, addr, len);
+  barrier();
+  return ret;
+}
+
+static noinline int vh_inet6_bind(struct socket *sock, struct sockaddr *addr, int len)
+{
+  struct sockaddr_in6 sin6;
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+  if (len >= sizeof(sin6) && addr &&
+      is_hook_active(HOOK_INET6_BIND_LL, uid) && is_target_uid_val(uid) &&
+      !copy_from_kernel_nofault(&sin6, addr, sizeof(sin6)) &&
+      sin6.sin6_family == AF_INET6 && sin6.sin6_scope_id &&
+      (ipv6_addr_type(&sin6.sin6_addr) & IPV6_ADDR_MULTICAST) &&
+      is_active_vpn_ifindex(sin6.sin6_scope_id)) {
+    record_kmod_intercept(uid, 4);
+    return -ENODEV;
+  }
+  return vh_call_inet6_bind(sock, addr, len);
+}
+
 struct socket_bind_kprobe_hook {
 	const char *name;
 	unsigned long replacement;
@@ -334,6 +485,18 @@ static void socket_bind_kprobe_post(struct kprobe *kp, struct pt_regs *regs,
 }
 
 static struct socket_bind_kprobe_hook socket_bind_kprobe_hooks[] = {
+  { .name = "udpv6_setsockopt", .replacement = (unsigned long)vh_udpv6_setsockopt,
+    .kp = { .symbol_name = "udpv6_setsockopt", .pre_handler = socket_bind_kprobe_pre,
+            .post_handler = socket_bind_kprobe_post } },
+  { .name = "inet6_bind", .replacement = (unsigned long)vh_inet6_bind,
+    .kp = { .symbol_name = "inet6_bind", .pre_handler = socket_bind_kprobe_pre,
+            .post_handler = socket_bind_kprobe_post } },
+  { .name = "ip_setsockopt", .replacement = (unsigned long)vh_ip_setsockopt,
+    .kp = { .symbol_name = "ip_setsockopt", .pre_handler = socket_bind_kprobe_pre,
+            .post_handler = socket_bind_kprobe_post } },
+  { .name = "ipv6_setsockopt", .replacement = (unsigned long)vh_ipv6_setsockopt,
+    .kp = { .symbol_name = "ipv6_setsockopt", .pre_handler = socket_bind_kprobe_pre,
+            .post_handler = socket_bind_kprobe_post } },
 	{
 		.name = "sock_setsockopt",
 		.replacement = (unsigned long)vpnhide_sock_setsockopt,
@@ -395,10 +558,26 @@ int register_socket_bind_hooks(void)
 			&socket_bind_kprobe_hooks[i];
 
 		ret = register_kprobe(&hook->kp);
+        if (ret && (!strcmp(hook->name, "ip_setsockopt") ||
+                    !strcmp(hook->name, "ipv6_setsockopt") ||
+                    !strcmp(hook->name, "udpv6_setsockopt") ||
+                    !strcmp(hook->name, "inet6_bind"))) {
+            pr_warn(MODNAME ": optional redirect kprobe(%s) unavailable: %d\n",
+                    hook->name, ret);
+            continue;
+        }
 		if (ret)
 			goto fail;
 		hook->registered = true;
-		if (i == 0)
+        if (strcmp(hook->name, "udpv6_setsockopt") == 0)
+            vh_original_udpv6_setsockopt = (vh_ip_setsockopt_fn)hook->kp.addr;
+        else if (strcmp(hook->name, "inet6_bind") == 0)
+            vh_original_inet6_bind = (vh_inet6_bind_fn)hook->kp.addr;
+        else if (strcmp(hook->name, "ip_setsockopt") == 0)
+            vh_original_ip_setsockopt = (vh_ip_setsockopt_fn)hook->kp.addr;
+        else if (strcmp(hook->name, "ipv6_setsockopt") == 0)
+            vh_original_ipv6_setsockopt = (vh_ip_setsockopt_fn)hook->kp.addr;
+        else if (strcmp(hook->name, "sock_setsockopt") == 0)
 			original_sock_setsockopt =
 				(sock_setsockopt_fn)hook->kp.addr;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
