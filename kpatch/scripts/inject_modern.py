@@ -528,19 +528,22 @@ def inject_socket_bind_index() -> None:
 def inject_ipv6_point_addr() -> None:
     rel = "net/ipv6/addrconf.c"
     ensure_include(rel)
-    old = "\tif (ifm->ifa_index)\n\t\tdev = dev_get_by_index("
     text = read(rel)
     start, end = function_span(text, "inet6_rtm_getaddr")
     body = text[start:end]
     marker = "vpnhide_should_hide_ifindex(ifm->ifa_index)"
     if marker in body:
         return
-    if body.count(old) != 1:
-        fail(f"{rel}:inet6_rtm_getaddr: missing index lookup anchor")
+    candidates = ("dev_get_by_index(", "__dev_get_by_index(")
+    names = [name for name in candidates
+             if body.count("\tif (ifm->ifa_index)\n\t\tdev = " + name) == 1]
+    if len(names) != 1:
+        fail(f"{rel}:inet6_rtm_getaddr: missing or ambiguous index lookup")
+    old = "\tif (ifm->ifa_index)\n\t\tdev = " + names[0]
     new = ("#ifdef CONFIG_VPNHIDE\n"
            "\tif (ifm->ifa_index && !vpnhide_should_hide_ifindex(ifm->ifa_index))\n"
            "#else\n\tif (ifm->ifa_index)\n#endif\n"
-           "\t\tdev = dev_get_by_index(")
+           "\t\tdev = " + names[0])
     write(rel, text[:start] + body.replace(old, new, 1) + text[end:])
 
 
@@ -605,7 +608,7 @@ def inject_point_index_queries() -> None:
     for rel, function in targets:
         text = read(rel)
         # Some kernels do not implement a given optional API.
-        if function == "rtnl_mdb_get" and "rtnl_mdb_get(" not in text:
+        if function in ("rtnl_mdb_get", "rtnl_fdb_get", "neigh_get") and function + "(" not in text:
             continue
         start, end = function_span(text, function)
         ensure_include(rel)
@@ -615,6 +618,10 @@ def inject_point_index_queries() -> None:
         if "vpnhide_point_query_error(nlh)" in body:
             continue
         match = re.search(r"(?m)^\terr = ", body)
+        if function == "rtnl_stats_get":
+            early = re.search(r"(?m)^\tif \(nlmsg_len\(nlh\)", body)
+            if early and (not match or early.start() < match.start()):
+                match = early
         if not match:
             # Newer kernels reject an address-less neighbour query before
             # resolving its interface and have no corresponding err path.
@@ -640,7 +647,9 @@ def inject_tc_point_queries() -> None:
             marker="vpnhide_should_hide_ifindex(tcm->tcm_ifindex)")
     rel = "net/sched/cls_api.c"
     ensure_include(rel)
-    insert_in_function(rel, "tc_get_tfilter", "\tt = nlmsg_data(n);",
+    text = read(rel)
+    function = "tc_get_tfilter" if "tc_get_tfilter(" in text else "tc_ctl_tfilter"
+    insert_in_function(rel, function, "\tt = nlmsg_data(n);",
         "\n#ifdef CONFIG_VPNHIDE\n"
         "\tif (n->nlmsg_type == RTM_GETTFILTER && vpnhide_should_hide_ifindex(t->tcm_ifindex))\n"
         "\t\treturn -ENODEV;\n#endif\n", before=False,
@@ -665,7 +674,7 @@ def inject_stats_netconf() -> None:
             "#endif\n", marker="vpnhide_should_hide_ifindex(ifindex)")
 
 
-def inject_strict_address_dumps() -> None:
+def inject_strict_address_dumps(*, optional: bool = False) -> None:
     # The per-device dump callback runs after the request was validated but
     # before the index is resolved; preserving native parsing is important.
     for rel, function in (("net/ipv4/devinet.c", "inet_dump_ifaddr"),
@@ -675,7 +684,12 @@ def inject_strict_address_dumps() -> None:
             text = read(rel)
             start, end = function_span(text, function)
             if "\t\tif (fillargs.ifindex) {" not in text[start:end]:
-                function = "inet_dump_addr"
+                if "inet_dump_addr(" in text:
+                    function = "inet_dump_addr"
+                elif optional:
+                    continue
+                else:
+                    fail(f"{rel}:{function}: missing strict dump support")
         import re
         text = read(rel)
         start, end = function_span(text, function)
@@ -684,6 +698,8 @@ def inject_strict_address_dumps() -> None:
         if "vpnhide_should_hide_ifindex(fillargs.ifindex)" in body:
             continue
         if body.count(anchor) != 1:
+            if optional and anchor not in body:
+                continue
             fail(f"{rel}:{function}: missing strict ifindex anchor")
         checks = re.findall(r"if \(err < 0\)\s*goto (done|put_tgt_net);", body[:body.index(anchor)])
         if not checks:
@@ -715,7 +731,7 @@ def inject_ip_interface_options() -> None:
     rel = "net/ipv6/ipv6_sockglue.c"
     ensure_include(rel)
     insert_in_function(rel, "do_ipv6_setsockopt",
-        "\t\tretv = ip6_datagram_send_ctl(net, sk, &msg, &fl6, &ipc6);",
+        "\t\tretv = ip6_datagram_send_ctl(",
         "#ifdef CONFIG_VPNHIDE\n"
         "\t\tif (vpnhide_pktoptions_hidden(opt + 1, optlen)) {\n"
         "\t\t\tretv = -ENODEV;\n\t\t\tgoto done;\n\t\t}\n#endif\n",

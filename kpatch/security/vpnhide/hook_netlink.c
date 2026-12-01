@@ -187,7 +187,6 @@ EXPORT_SYMBOL_GPL(vpnhide_point_route_hidden);
 
 int vpnhide_point_query_error(const struct nlmsghdr *nlh)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	u32 index;
 	int error = -ENODEV;
 
@@ -248,9 +247,6 @@ int vpnhide_point_query_error(const struct nlmsghdr *nlh)
 		return 0;
 	}
 	return vpnhide_should_hide_ifindex(index) ? error : 0;
-#else
-	return 0;
-#endif
 }
 EXPORT_SYMBOL_GPL(vpnhide_point_query_error);
 
@@ -343,7 +339,6 @@ bool vpnhide_skip_fib_rule(struct sk_buff *skb, struct fib_rule *rule)
 		return true;
 	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	/* Android netd explicit-network rules associate table 1000 + ifindex
 	 * with the interface. Limit this heuristic to the known rule shape. */
 	if (rule->pref == 13000 && rule->mark_mask == 0xcffff &&
@@ -353,8 +348,6 @@ bool vpnhide_skip_fib_rule(struct sk_buff *skb, struct fib_rule *rule)
 		record_kmod_intercept(uid, HOOK_FIB_RULE_FILL);
 		return true;
 	}
-
-#endif
 
 	/* Hide UID split-routing rules — covers "RTM_GETRULE UID route leak":
 	 * any rule with a uid_range that includes the target or any app UID

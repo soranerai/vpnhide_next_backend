@@ -64,6 +64,7 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 			}
 			break;
 		}
+#ifdef VPNHIDE_NATIVE_SO_BINDTOIFINDEX
 		case SO_BINDTOIFINDEX: {
 			int ifindex = 0;
 
@@ -72,12 +73,14 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 			if (VPNHIDE_COPY_FROM_SOCKPTR(&ifindex, optval,
 					      sizeof(ifindex)))
 				break;
-			if (ifindex && is_active_vpn_ifindex(ifindex)) {
-				record_kmod_intercept(uid, HOOK_SETSOCKOPT);
+			/* Some old kernels accept an absent positive index. Deny
+			 * unknown indices too, so a hidden interface is indistinguishable
+			 * from an absent one for a targeted caller. */
+			if (ifindex > 0 && vpnhide_deny_bind_index(sock->sk, ifindex))
 				return -ENODEV;
-			}
 			break;
 		}
+#endif /* VPNHIDE_NATIVE_SO_BINDTOIFINDEX */
 
 #endif
 

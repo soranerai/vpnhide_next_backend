@@ -155,10 +155,9 @@ ip_setup rule add uidrange 115555-115555 table 199 2>/dev/null
 ip_setup rule add iif vpn0 table 200 2>/dev/null
 ip_setup rule add oif vpn0 table 201 2>/dev/null
 # Session vectors require Android-style fwmark rules and live anycast entries.
-case "$(uname -r)" in
-  4.*|5.[0-9].*) SESSION_FINDINGS=0 ;;
-  *) SESSION_FINDINGS=1 ;;
-esac
+# Run the same visibility probes on legacy kernels as a baseline as well.
+# Unsupported APIs must be reported explicitly by the individual vectors.
+SESSION_FINDINGS=1
 if [ "$SESSION_FINDINGS" -eq 1 ]; then
     _vpn_index=$(cat /sys/class/net/vpn0/ifindex)
     _lo_index=$(cat /sys/class/net/lo/ifindex)
