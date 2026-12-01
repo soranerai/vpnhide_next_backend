@@ -320,6 +320,10 @@ void unregister_point_index_probes(void);
 extern struct kretprobe rtnl_fill_krp;
 extern struct kretprobe vh_stats_fill_krp, vh_netconf4_fill_krp, vh_netconf6_fill_krp;
 extern struct kretprobe vh_multicast_fill_krp, vh_anycast_fill_krp, vh_in6_dump_krp;
+extern struct kretprobe vh_ethtool_header_krp;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+extern struct kretprobe vh_ethtool_dump_krp;
+#endif
 extern struct kretprobe inet6_fill_krp;
 extern struct kretprobe inet_fill_krp;
 extern struct kretprobe fib_route_krp;

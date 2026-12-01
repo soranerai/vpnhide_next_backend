@@ -2271,6 +2271,10 @@ static struct kretprobe_reg probes[] = {
     {&vh_multicast_fill_krp, "inet6_fill_ifmcaddr", NULL, false, -1},
     {&vh_anycast_fill_krp, "inet6_fill_ifacaddr", NULL, false, -1},
     {&vh_in6_dump_krp, "in6_dump_addrs", NULL, false, -1},
+    {&vh_ethtool_header_krp, "ethnl_fill_reply_header", NULL, false, -1},
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+    {&vh_ethtool_dump_krp, "ethnl_default_dumpit", NULL, false, -1},
+#endif
 };
 
 static int __init vpnhide_init(void) {

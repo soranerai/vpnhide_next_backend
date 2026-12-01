@@ -214,3 +214,127 @@ def rule_test():
 report('fwmark_rule_table',rule_test)
 for variant in ('mark','duplicate','batch'):
     report('route_'+variant,lambda variant=variant:route_test(variant))
+
+# Session 2: check the terminal status, including NLMSG_DONE payload errors.
+def session2_query(kind, index):
+    strict = kind.startswith('strict_') or kind == 'fdb_dump'
+    dump_request = strict
+    if kind.startswith('strict_'):
+        typ, family = {'strict_addr4': (22, socket.AF_INET),
+                       'strict_addr6': (22, socket.AF_INET6),
+                       'strict_multicast6': (58, socket.AF_INET6),
+                       'strict_anycast6': (62, socket.AF_INET6)}[kind]
+        payload = struct.pack('=BBBBI', family, 0, 0, 0, index)
+    elif kind == 'mdb':
+        typ, payload = 86, struct.pack('=B3xI', socket.AF_BRIDGE, index)
+    elif kind == 'stats_empty':
+        typ, payload = 94, struct.pack('=B3xII', 0, index, 0)
+    elif kind in ('fdb_point','fdb_dump'):
+        typ = 30
+        payload = struct.pack('=B3xiHBB', socket.AF_BRIDGE, index if kind == 'fdb_point' else 0, 0, 0, 0)
+        payload += attr(2, bytes((2,0,0,0,0,1))) if kind == 'fdb_point' else attr(9, U32(index))
+    elif kind == 'neigh':
+        typ, payload = 30, struct.pack('=B3xiHBB', socket.AF_INET, index, 0, 0, 0)
+    else:
+        raise ValueError(kind)
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as s:
+            s.settimeout(2)
+            if strict:
+                s.setsockopt(270, 12, 1)  # SOL_NETLINK, NETLINK_GET_STRICT_CHK
+            s.bind((0, 0))
+            s.send(struct.pack('=IHHII', 16+len(payload), typ,
+                               0x301 if dump_request else 1, 202, 0)+payload)
+            for _ in range(64):
+                data, _, flags, peer = s.recvmsg(65536)
+                if not data or flags & socket.MSG_TRUNC or peer[0]:
+                    raise ValueError('invalid netlink datagram')
+                while len(data) >= 16:
+                    n, t, f, seq, _ = struct.unpack_from('=IHHII', data)
+                    if n < 16 or n > len(data): raise ValueError('invalid netlink message')
+                    body = data[16:n]
+                    if seq == 202:
+                        if f & 16: return errno.EINTR
+                        if t in (2, 3):
+                            if len(body) < 4: raise ValueError('missing terminal status')
+                            status = struct.unpack_from('=i', body)[0]
+                            if status > 0: raise ValueError('invalid terminal status')
+                            if t == 3 or status: return -status
+                        elif not dump_request:
+                            return 0
+                    data = data[align(n):]
+                if data: raise ValueError('unaligned netlink datagram')
+            raise ValueError('no terminal reply')
+    except OSError as e:
+        return e.errno
+
+def session2_test(kind):
+    root = session2_query(kind, VPN)
+    lo, absent, hidden1, hidden2 = run_child(lambda: [session2_query(kind, LO),
+        session2_query(kind, ABSENT), session2_query(kind, VPN), session2_query(kind, VPN)])
+    detail = 'root=%s lo=%s absent=%s hidden=%s,%s' % (root,lo,absent,hidden1,hidden2)
+    if lo in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EPROTONOSUPPORT) and lo == absent:
+        print('RESULT session2_%s=SKIP (unavailable: %s)' % (kind, detail), flush=True)
+        return
+    if lo == absent == hidden1 == hidden2 == root:
+        print('RESULT session2_%s=SKIP (controls indistinguishable: %s)' % (kind, detail), flush=True)
+        return
+    ok = absent == errno.ENODEV and lo != absent and root != absent and hidden1 == hidden2 == absent
+    print('RESULT session2_%s=%s (%s)' % (kind,'PASS' if ok else 'FAIL',detail), flush=True)
+
+for kind in ('strict_addr4','strict_addr6','strict_multicast6','strict_anycast6',
+             'mdb','stats_empty','neigh','fdb_point','fdb_dump'):
+    try: session2_test(kind)
+    except Exception as e: print('RESULT session2_%s=FAIL (test error: %s)' % (kind,e),flush=True)
+
+def generic_exchange(sock, typ, payload, dump):
+    sock.send(struct.pack('=IHHII',16+len(payload),typ,0x301 if dump else 1,303,0)+payload)
+    results=[]
+    for _ in range(64):
+        data, _, flags, peer = sock.recvmsg(65536)
+        if not data or flags & socket.MSG_TRUNC or peer[0]: raise ValueError('invalid generic netlink datagram')
+        while len(data) >= 16:
+            length, kind, flags, seq, _ = struct.unpack_from('=IHHII',data)
+            if length < 16 or length > len(data): raise ValueError('invalid generic netlink reply')
+            body=data[16:length]
+            if seq == 303:
+                if flags & 16: raise OSError(errno.EINTR,'interrupted dump')
+                if kind in (2,3):
+                    if len(body)<4: raise ValueError('missing generic netlink status')
+                    status=struct.unpack_from('=i',body)[0]
+                    if status < 0: raise OSError(-status,'generic netlink')
+                    if kind == 3: return results
+                else:
+                    results.append((kind,body))
+                    if not dump: return results
+            data=data[align(length):]
+        if data: raise ValueError('unaligned generic netlink reply')
+    raise ValueError('incomplete generic netlink dump')
+
+def ethtool_dump():
+    try:
+        with socket.socket(socket.AF_NETLINK,socket.SOCK_RAW,16) as s:
+            s.settimeout(2); s.bind((0,0))
+            family_reply=generic_exchange(s,16,struct.pack('=BBH',3,1,0)+attr(2,b'ethtool\0'),False)
+            ids=[struct.unpack_from('=H',v)[0] for _,body in family_reply for k,v in attrs(body[4:]) if k==1 and len(v)>=2]
+            if len(ids)!=1: raise ValueError('ethtool family missing')
+            observations=[]
+            for kind,body in generic_exchange(s,ids[0],struct.pack('=BBH',11,1,0)+attr(0x8001,b''),True):
+                if kind != ids[0] or len(body)<4 or body[0]!=11: continue
+                for k,v in attrs(body[4:]):
+                    if k != 1: continue
+                    nested=dict(attrs(v))
+                    if 1 not in nested or len(nested[1]) != 4 or 2 not in nested: raise ValueError('invalid ethtool device header')
+                    observations.append([struct.unpack('=I',nested[1])[0], nested[2].split(b'\0',1)[0].decode()])
+            return [0, observations]
+    except OSError as e: return [e.errno, []]
+
+def session2_ethtool_test():
+    root=ethtool_dump(); target=run_child(ethtool_dump)
+    if root[0] == target[0] and target[0] in (errno.EPERM,errno.EACCES,errno.EOPNOTSUPP,errno.ENOENT,errno.EPROTONOSUPPORT):
+        print('RESULT session2_ethtool=SKIP (root=%s target=%s)' % (root[0],target[0]),flush=True); return
+    rid=[x[0] for x in root[1]]; tid=[x[0] for x in target[1]]
+    ok=root[0]==target[0]==0 and VPN in rid and LO in rid and LO in tid and VPN not in tid
+    print('RESULT session2_ethtool=%s (root=%s target=%s)' % ('PASS' if ok else 'FAIL',root,target),flush=True)
+try: session2_ethtool_test()
+except Exception as e: print('RESULT session2_ethtool=FAIL (test error: %s)' % e,flush=True)

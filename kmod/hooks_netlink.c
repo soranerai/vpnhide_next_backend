@@ -1,6 +1,9 @@
 #include "vpnhide_kmod.h"
 #include <linux/compat.h>
 #include <linux/if_addrlabel.h>
+#include <linux/if_bridge.h>
+#include <linux/neighbour.h>
+#include <linux/if_link.h>
 #include <linux/pkt_sched.h>
 
 /* --- dev_ioctl hook --- */
@@ -668,6 +671,50 @@ static int vh_point_index_pre(struct kprobe *kp, struct pt_regs *regs)
     record_kmod_intercept(uid, 1);
     instruction_pointer_set(regs, (unsigned long)vh_point_missing_device);
     return 1;
+  case RTM_GETSTATS: {
+    struct if_stats_msg *stats;
+    if (nlh->nlmsg_len != NLMSG_LENGTH(sizeof(*stats)))
+      return 0;
+    stats = NLMSG_DATA(nlh);
+    if (stats->filter_mask)
+      return 0;
+    index = stats->ifindex;
+    break;
+  }
+  case RTM_GETMDB: {
+    struct br_port_msg *port;
+    if (nlh->nlmsg_len != NLMSG_LENGTH(sizeof(*port)))
+      return 0;
+    port = NLMSG_DATA(nlh);
+    if (port->family != AF_BRIDGE)
+      return 0;
+    index = port->ifindex;
+    break;
+  }
+  case RTM_GETNEIGH: {
+    struct ndmsg *neigh;
+    if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*neigh)))
+      return 0;
+    neigh = NLMSG_DATA(nlh);
+    if (neigh->ndm_family == AF_BRIDGE) {
+      struct rtattr *a;
+      int rem = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*neigh));
+      a = (struct rtattr *)((char *)neigh + NLMSG_ALIGN(sizeof(*neigh)));
+      if (!RTA_OK(a, rem) || a->rta_type != NDA_LLADDR ||
+          RTA_PAYLOAD(a) != ETH_ALEN || RTA_ALIGN(a->rta_len) != rem)
+        return 0;
+    } else if ((neigh->ndm_family != AF_INET && neigh->ndm_family != AF_INET6) ||
+               nlh->nlmsg_len != NLMSG_LENGTH(sizeof(*neigh))) {
+      return 0;
+    }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+    /* On 6.18 the unadorned IP request is rejected before device lookup. */
+    if (neigh->ndm_family != AF_BRIDGE)
+      return 0;
+#endif
+    index = neigh->ndm_ifindex;
+    break;
+  }
   case RTM_GETADDRLABEL:
     if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrlblmsg)))
       return 0;
@@ -694,7 +741,68 @@ static int vh_point_index_pre(struct kprobe *kp, struct pt_regs *regs)
 static void vh_point_index_post(struct kprobe *kp, struct pt_regs *regs,
                                 unsigned long flags) { }
 
+/* A filtered strict dump otherwise succeeds even when all of the hidden
+ * interface's records were removed. Reject it before the dump callback runs. */
+static noinline int vh_strict_dump_missing(struct sk_buff *skb,
+                                          struct netlink_callback *cb)
+{
+  return -ENODEV;
+}
+
+static int vh_strict_dump_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+  struct netlink_callback *cb = (struct netlink_callback *)regs->regs[1];
+  const struct nlmsghdr *nlh;
+  const struct ifaddrmsg *ifa;
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+  if (!is_target_uid_val(uid) || !is_hook_active(HOOK_RTNL_FILL, uid) ||
+      !cb || !cb->strict_check || !(nlh = cb->nlh))
+    return 0;
+  if (nlh->nlmsg_type == RTM_GETNEIGH) {
+    const struct ndmsg *ndm;
+    struct rtattr *a;
+    int rem;
+    u32 index;
+    if (nlh->nlmsg_len < NLMSG_LENGTH(sizeof(*ndm)))
+      return 0;
+    ndm = NLMSG_DATA(nlh);
+    rem = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*ndm));
+    a = (struct rtattr *)((char *)ndm + NLMSG_ALIGN(sizeof(*ndm)));
+    if (ndm->ndm_family != AF_BRIDGE || !RTA_OK(a, rem) ||
+        a->rta_type != NDA_MASTER || RTA_PAYLOAD(a) != sizeof(index) ||
+        RTA_ALIGN(a->rta_len) != rem)
+      return 0;
+    memcpy(&index, RTA_DATA(a), sizeof(index));
+    if (!index || !is_active_vpn_ifindex(index))
+      return 0;
+    record_kmod_intercept(uid, 1);
+    instruction_pointer_set(regs, (unsigned long)vh_strict_dump_missing);
+    return 1;
+  }
+  if (nlh->nlmsg_len != NLMSG_LENGTH(sizeof(*ifa)))
+    return 0;
+  if (nlh->nlmsg_type != RTM_GETADDR && nlh->nlmsg_type != RTM_GETMULTICAST &&
+      nlh->nlmsg_type != RTM_GETANYCAST)
+    return 0;
+  ifa = NLMSG_DATA(nlh);
+  if ((ifa->ifa_family != AF_INET && ifa->ifa_family != AF_INET6) ||
+      ifa->ifa_prefixlen || ifa->ifa_flags || ifa->ifa_scope ||
+      !ifa->ifa_index || !is_active_vpn_ifindex(ifa->ifa_index))
+    return 0;
+  record_kmod_intercept(uid, 1);
+  instruction_pointer_set(regs, (unsigned long)vh_strict_dump_missing);
+  return 1;
+}
+
 static struct kprobe vh_point_index_probes[] = {
+  { .symbol_name = "rtnl_fdb_dump", .pre_handler = vh_strict_dump_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "inet_dump_ifaddr", .pre_handler = vh_strict_dump_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "inet6_dump_addr", .pre_handler = vh_strict_dump_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "rtnl_stats_get", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "rtnl_mdb_get", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "rtnl_fdb_get", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
+  { .symbol_name = "neigh_get", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
   { .symbol_name = "inet6_rtm_getaddr", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
   { .symbol_name = "inet6_rtm_getroute", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
   { .symbol_name = "ip6addrlbl_get", .pre_handler = vh_point_index_pre, .post_handler = vh_point_index_post },
@@ -729,6 +837,92 @@ void unregister_point_index_probes(void)
       vh_point_index_registered[i] = false;
     }
 }
+
+/* ethtool generic netlink serializes an interface header before the reply.
+ * Returning EOPNOTSUPP makes its dump handler cancel this device's message
+ * and continue, while leaving its normal error/cleanup path responsible. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+/* Older dump loops leave EOPNOTSUPP as the terminal result if the last
+ * device was skipped. Track nested callbacks by task so a filtered final
+ * device does not turn an otherwise successful dump into an error. */
+struct vh_ethtool_dump_data {
+  struct list_head node;
+  struct task_struct *task;
+  struct sk_buff *skb;
+  bool filtered;
+};
+static LIST_HEAD(vh_ethtool_dumps);
+static DEFINE_SPINLOCK(vh_ethtool_dumps_lock);
+
+static int vh_ethtool_dump_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+  struct vh_ethtool_dump_data *data = (void *)ri->data;
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+  if (!is_hook_active(HOOK_RTNL_FILL, uid) || !is_target_uid_val(uid))
+    return 1;
+  data->task = current;
+  data->skb = (struct sk_buff *)regs->regs[0];
+  data->filtered = false;
+  spin_lock(&vh_ethtool_dumps_lock);
+  list_add(&data->node, &vh_ethtool_dumps);
+  spin_unlock(&vh_ethtool_dumps_lock);
+  return 0;
+}
+
+static int vh_ethtool_dump_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+  struct vh_ethtool_dump_data *data = (void *)ri->data;
+  spin_lock(&vh_ethtool_dumps_lock);
+  list_del(&data->node);
+  spin_unlock(&vh_ethtool_dumps_lock);
+  if (data->filtered && (int)regs_return_value(regs) == -EOPNOTSUPP)
+    regs_set_return_value(regs, data->skb ? data->skb->len : 0);
+  return 0;
+}
+
+struct kretprobe vh_ethtool_dump_krp = {
+  .handler = vh_ethtool_dump_ret, .entry_handler = vh_ethtool_dump_entry,
+  .data_size = sizeof(struct vh_ethtool_dump_data),
+  .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
+  .kp.symbol_name = "ethnl_default_dumpit",
+};
+#endif
+
+static int vh_ethtool_header_entry(struct kretprobe_instance *ri,
+                                   struct pt_regs *regs)
+{
+  struct net_device *dev = (struct net_device *)regs->regs[1];
+  uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+  if (!is_hook_active(HOOK_RTNL_FILL, uid) || !is_target_uid_val(uid) ||
+      !dev || !is_active_vpn_ifindex(dev->ifindex))
+    return 1;
+  return 0;
+}
+
+static int vh_ethtool_header_ret(struct kretprobe_instance *ri,
+                                 struct pt_regs *regs)
+{
+  if ((int)regs_return_value(regs) >= 0) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+    struct vh_ethtool_dump_data *dump;
+    spin_lock(&vh_ethtool_dumps_lock);
+    list_for_each_entry(dump, &vh_ethtool_dumps, node)
+      if (dump->task == current)
+        dump->filtered = true;
+    spin_unlock(&vh_ethtool_dumps_lock);
+#endif
+    record_kmod_intercept(from_kuid(&init_user_ns, current_uid()), 1);
+    regs_set_return_value(regs, -EOPNOTSUPP);
+  }
+  return 0;
+}
+
+struct kretprobe vh_ethtool_header_krp = {
+  .handler = vh_ethtool_header_ret, .entry_handler = vh_ethtool_header_entry,
+  .maxactive = VPNHIDE_KRETPROBE_MAXACTIVE,
+  .kp.symbol_name = "ethnl_fill_reply_header",
+};
 
 /* --- Routing seq show hooks --- */
 
