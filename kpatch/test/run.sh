@@ -92,6 +92,7 @@ VTESTS="$HERE/vector_tests.py"
 [ -f "$VTESTS" ] || VTESTS="$HERE/../../kmod/test/vector_tests.py"
 [ -f "$VTESTS" ] || { echo "ERROR: vector_tests.py not found"; exit 2; }
 cp "$VTESTS"         "$RFS/vector_tests.py"
+cp "$HERE/../../kmod/test/session_findings_tests.py" "$RFS/session_findings_tests.py"
 cp "$HERE/init.sh"   "$RFS/init"
 if [ -f "$HERE/../../kmod/test/.cache/ifconf-compat" ]; then
     cp "$HERE/../../kmod/test/.cache/ifconf-compat" "$RFS/ifconf-compat"

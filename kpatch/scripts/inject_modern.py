@@ -480,6 +480,7 @@ def inject_point_route() -> None:
         rel, "inet_rtm_getroute",
         ("\terr = inet_rtm_valid_getroute_req(", "\terr = nlmsg_parse("),
         "#ifdef CONFIG_VPNHIDE\n"
+        "\tif (vpnhide_point_route_hidden(nlh, false))\n\t\treturn -ENODEV;\n"
         "\t{\n\t\tstruct sk_buff *_vh_copy = vpnhide_rewrite_getroute(in_skb, nlh);\n"
         "\t\tif (_vh_copy) {\n"
         f"\t\t\tint _vh_ret = inet_rtm_getroute(_vh_copy, (struct nlmsghdr *)_vh_copy->data{extra});\n"
@@ -487,12 +488,30 @@ def inject_point_route() -> None:
         "\t\t}\n\t}\n#endif\n",
         marker="vpnhide_rewrite_getroute(in_skb, nlh)",
     )
+    text = read(rel)
+    start, end = function_span(text, "inet_rtm_getroute")
+    body = text[start:end]
+    if "vpnhide_point_route_hidden(nlh, false)" not in body:
+        anchor = "\t{\n\t\tstruct sk_buff *_vh_copy = vpnhide_rewrite_getroute(in_skb, nlh);"
+        if body.count(anchor) != 1:
+            fail(f"{rel}:inet_rtm_getroute: missing route rewrite anchor")
+        body = body.replace(anchor, "\tif (vpnhide_point_route_hidden(nlh, false))\n\t\treturn -ENODEV;\n" + anchor, 1)
+        write(rel, text[:start] + body + text[end:])
     insert_in_function(
         rel, "inet_rtm_getroute", "\terr = rtnl_unicast(skb, net,",
         "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_hidden_route_reply(skb)) {\n"
         "\t\tkfree_skb(skb);\n\t\treturn -ENETUNREACH;\n\t}\n#endif\n",
         marker="vpnhide_hidden_route_reply(skb)",
     )
+
+
+def inject_point_route6() -> None:
+    rel = "net/ipv6/route.c"
+    ensure_include(rel)
+    insert_at_compatible_anchor(rel, "inet6_rtm_getroute",
+        ("\terr = inet6_rtm_valid_getroute_req(", "\terr = nlmsg_parse("),
+        "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_point_route_hidden(nlh, true))\n"
+        "\t\treturn -ENODEV;\n#endif\n", "vpnhide_point_route_hidden(nlh, true)")
 
 
 def inject_socket_bind_index() -> None:
@@ -504,6 +523,235 @@ def inject_socket_bind_index() -> None:
         "#ifdef CONFIG_VPNHIDE\n\tif (vpnhide_deny_bind_index(sk, ifindex))\n\t\treturn -ENODEV;\n#endif\n",
         "vpnhide_deny_bind_index(sk, ifindex)",
     )
+
+
+def inject_ipv6_point_addr() -> None:
+    rel = "net/ipv6/addrconf.c"
+    ensure_include(rel)
+    old = "\tif (ifm->ifa_index)\n\t\tdev = dev_get_by_index("
+    text = read(rel)
+    start, end = function_span(text, "inet6_rtm_getaddr")
+    body = text[start:end]
+    marker = "vpnhide_should_hide_ifindex(ifm->ifa_index)"
+    if marker in body:
+        return
+    if body.count(old) != 1:
+        fail(f"{rel}:inet6_rtm_getaddr: missing index lookup anchor")
+    new = ("#ifdef CONFIG_VPNHIDE\n"
+           "\tif (ifm->ifa_index && !vpnhide_should_hide_ifindex(ifm->ifa_index))\n"
+           "#else\n\tif (ifm->ifa_index)\n#endif\n"
+           "\t\tdev = dev_get_by_index(")
+    write(rel, text[:start] + body.replace(old, new, 1) + text[end:])
+
+
+def inject_ipv6_group_dumps() -> None:
+    rel = "net/ipv6/addrconf.c"
+    ensure_include(rel)
+    text = read(rel)
+    start, end = function_span(text, "in6_dump_addrs")
+    body = text[start:end]
+    anchor = "\n\tread_lock_bh(&idev->lock);" if body.count("\n\tread_lock_bh(&idev->lock);") == 1 else "\tswitch (fillargs->type) {"
+    insert_in_function(rel, "in6_dump_addrs", anchor,
+        "#ifdef CONFIG_VPNHIDE\n"
+        "\tif (idev && idev->dev && vpnhide_should_hide_dev_hook(idev->dev, VPNHIDE_HOOK_INET6_FILL))\n"
+        "\t\treturn 0;\n"
+        "#endif\n", marker="vpnhide_should_hide_dev_hook(idev->dev, VPNHIDE_HOOK_INET6_FILL)")
+
+
+def inject_ethtool_dump() -> None:
+    rel = "net/ethtool/netlink.c"
+    ensure_include(rel)
+    text = read(rel)
+    start, end = function_span(text, "ethnl_default_dumpit")
+    body = text[start:end]
+    marker = "vpnhide_should_hide_dev_hook(dev, VPNHIDE_HOOK_RTNL_FILL)"
+    if marker in body:
+        return
+    modern = "\tfor_each_netdev_dump(net, dev, ctx->pos_ifindex) {"
+    old = "\t\thlist_for_each_entry(dev, head, index_hlist) {"
+    if body.count(modern) == 1:
+        anchor = modern
+        block = ("\n#ifdef CONFIG_VPNHIDE\n"
+                 "\t\tif (vpnhide_should_hide_dev_hook(dev, VPNHIDE_HOOK_RTNL_FILL))\n"
+                 "\t\t\tcontinue;\n#endif\n")
+    elif body.count(old) == 1:
+        anchor = old
+        block = ("\n#ifdef CONFIG_VPNHIDE\n"
+                 "\t\t\tif (vpnhide_should_hide_dev_hook(dev, VPNHIDE_HOOK_RTNL_FILL))\n"
+                 "\t\t\t\tgoto cont;\n#endif\n")
+    else:
+        fail(f"{rel}:ethnl_default_dumpit: missing device iteration anchor")
+    insert_in_function(rel, "ethnl_default_dumpit", anchor, block,
+                       before=False, marker=marker)
+
+
+def inject_fdb_dump() -> None:
+    rel = "net/core/rtnetlink.c"
+    ensure_include(rel)
+    insert_in_function(rel, "rtnl_fdb_dump", "\tif (br_idx) {",
+        "#ifdef CONFIG_VPNHIDE\n"
+        "\tif (cb->strict_check && vpnhide_should_hide_ifindex(br_idx))\n"
+        "\t\treturn -ENODEV;\n#endif\n",
+        marker="vpnhide_should_hide_ifindex(br_idx)")
+
+
+def inject_point_index_queries() -> None:
+    import re
+    targets = (("net/core/rtnetlink.c", "rtnl_stats_get"),
+               ("net/core/rtnetlink.c", "rtnl_mdb_get"),
+               ("net/core/rtnetlink.c", "rtnl_fdb_get"),
+               ("net/core/neighbour.c", "neigh_get"),
+               ("net/ipv6/addrlabel.c", "ip6addrlbl_get"))
+    for rel, function in targets:
+        text = read(rel)
+        # Some kernels do not implement a given optional API.
+        if function == "rtnl_mdb_get" and "rtnl_mdb_get(" not in text:
+            continue
+        start, end = function_span(text, function)
+        ensure_include(rel)
+        text = read(rel)
+        start, end = function_span(text, function)
+        body = text[start:end]
+        if "vpnhide_point_query_error(nlh)" in body:
+            continue
+        match = re.search(r"(?m)^\terr = ", body)
+        if not match:
+            # Newer kernels reject an address-less neighbour query before
+            # resolving its interface and have no corresponding err path.
+            if function == "neigh_get":
+                continue
+            fail(f"{rel}:{function}: missing request validation anchor")
+        block = ("#ifdef CONFIG_VPNHIDE\n"
+                 "\t{\n\t\tint _vh_err = vpnhide_point_query_error(nlh);\n"
+                 "\t\tif (_vh_err)\n\t\t\treturn _vh_err;\n\t}\n#endif\n")
+        pos = start + match.start()
+        write(rel, text[:pos] + block + text[pos:])
+
+
+def inject_tc_point_queries() -> None:
+    rel = "net/sched/sch_api.c"
+    ensure_include(rel)
+    for function, msg_type in (("tc_get_qdisc", "RTM_GETQDISC"),
+                               ("tc_ctl_tclass", "RTM_GETTCLASS")):
+        insert_in_function(rel, function, "\tdev = __dev_get_by_index(net, tcm->tcm_ifindex);",
+            "#ifdef CONFIG_VPNHIDE\n"
+            f"\tif (n->nlmsg_type == {msg_type} && vpnhide_should_hide_ifindex(tcm->tcm_ifindex))\n"
+            "\t\treturn -ENODEV;\n#endif\n",
+            marker="vpnhide_should_hide_ifindex(tcm->tcm_ifindex)")
+    rel = "net/sched/cls_api.c"
+    ensure_include(rel)
+    insert_in_function(rel, "tc_get_tfilter", "\tt = nlmsg_data(n);",
+        "\n#ifdef CONFIG_VPNHIDE\n"
+        "\tif (n->nlmsg_type == RTM_GETTFILTER && vpnhide_should_hide_ifindex(t->tcm_ifindex))\n"
+        "\t\treturn -ENODEV;\n#endif\n", before=False,
+        marker="vpnhide_should_hide_ifindex(t->tcm_ifindex)")
+
+
+def inject_stats_netconf() -> None:
+    rel = "net/core/rtnetlink.c"
+    ensure_include(rel)
+    insert_in_function(rel, "rtnl_fill_statsinfo", "\tnlh = nlmsg_put(",
+        "#ifdef CONFIG_VPNHIDE\n"
+        "\tif (dev && vpnhide_should_hide_ifindex(dev->ifindex))\n"
+        "\t\treturn (flags & NLM_F_MULTI) ? 0 : -ENODEV;\n"
+        "#endif\n", marker="vpnhide_should_hide_ifindex(dev->ifindex)")
+    for rel, function, ipv6 in (("net/ipv4/devinet.c", "inet_netconf_fill_devconf", "false"),
+                                 ("net/ipv6/addrconf.c", "inet6_netconf_fill_devconf", "true")):
+        ensure_include(rel)
+        insert_in_function(rel, function, "\tnlh = nlmsg_put(",
+            "#ifdef CONFIG_VPNHIDE\n"
+            "\tif (ifindex > 0 && vpnhide_should_hide_ifindex(ifindex))\n"
+            f"\t\treturn (flags & NLM_F_MULTI) ? 0 : vpnhide_netconf_missing_error({ipv6});\n"
+            "#endif\n", marker="vpnhide_should_hide_ifindex(ifindex)")
+
+
+def inject_strict_address_dumps() -> None:
+    # The per-device dump callback runs after the request was validated but
+    # before the index is resolved; preserving native parsing is important.
+    for rel, function in (("net/ipv4/devinet.c", "inet_dump_ifaddr"),
+                          ("net/ipv6/addrconf.c", "inet6_dump_addr")):
+        ensure_include(rel)
+        if function == "inet_dump_ifaddr":
+            text = read(rel)
+            start, end = function_span(text, function)
+            if "\t\tif (fillargs.ifindex) {" not in text[start:end]:
+                function = "inet_dump_addr"
+        import re
+        text = read(rel)
+        start, end = function_span(text, function)
+        body = text[start:end]
+        anchor = "\t\tif (fillargs.ifindex) {"
+        if "vpnhide_should_hide_ifindex(fillargs.ifindex)" in body:
+            continue
+        if body.count(anchor) != 1:
+            fail(f"{rel}:{function}: missing strict ifindex anchor")
+        checks = re.findall(r"if \(err < 0\)\s*goto (done|put_tgt_net);", body[:body.index(anchor)])
+        if not checks:
+            fail(f"{rel}:{function}: missing validated error exit")
+        exit_label = checks[-1]
+        insert_in_function(
+            rel, function, anchor,
+            "#ifdef CONFIG_VPNHIDE\n"
+            "\t\tif (vpnhide_should_hide_ifindex(fillargs.ifindex)) {\n"
+            f"\t\t\terr = -ENODEV;\n\t\t\tgoto {exit_label};\n\t\t}}\n"
+            "#endif\n", marker="vpnhide_should_hide_ifindex(fillargs.ifindex)",
+        )
+
+
+def inject_ip_interface_options() -> None:
+    rel = "net/ipv4/ip_sockglue.c"
+    ensure_include(rel)
+    insert_in_function(rel, "do_ip_setsockopt",
+        "\t\tifindex = (__force int)ntohl((__force __be32)val);",
+        "\n#ifdef CONFIG_VPNHIDE\n"
+        "\t\tif (vpnhide_should_hide_sock_ifindex(ifindex)) {\n"
+        "\t\t\terr = -EADDRNOTAVAIL;\n\t\t\tbreak;\n\t\t}\n#endif\n",
+        before=False, marker="vpnhide_should_hide_sock_ifindex(ifindex)")
+    insert_in_function(rel, "do_ip_setsockopt", "\t\tif (!mreq.imr_ifindex) {",
+        "#ifdef CONFIG_VPNHIDE\n"
+        "\t\tif (vpnhide_should_hide_sock_ifindex(mreq.imr_ifindex)) {\n"
+        "\t\t\terr = -EADDRNOTAVAIL;\n\t\t\tbreak;\n\t\t}\n#endif\n",
+        marker="vpnhide_should_hide_sock_ifindex(mreq.imr_ifindex)")
+    rel = "net/ipv6/ipv6_sockglue.c"
+    ensure_include(rel)
+    insert_in_function(rel, "do_ipv6_setsockopt",
+        "\t\tretv = ip6_datagram_send_ctl(net, sk, &msg, &fl6, &ipc6);",
+        "#ifdef CONFIG_VPNHIDE\n"
+        "\t\tif (vpnhide_pktoptions_hidden(opt + 1, optlen)) {\n"
+        "\t\t\tretv = -ENODEV;\n\t\t\tgoto done;\n\t\t}\n#endif\n",
+        marker="vpnhide_pktoptions_hidden(opt + 1, optlen)")
+    text = read(rel)
+    start, end = function_span(text, "do_ipv6_setsockopt")
+    body = text[start:end]
+    case = body.find("\tcase IPV6_UNICAST_IF:")
+    if case < 0:
+        fail(f"{rel}:do_ipv6_setsockopt: missing IPV6_UNICAST_IF")
+    locked = "lock_sock(sk);" in body[:case]
+    deny_unicast = "retv = -EADDRNOTAVAIL; break;" if locked else "return -EADDRNOTAVAIL;"
+    deny_multicast = "retv = -ENODEV; break;" if locked else "return -ENODEV;"
+    insert_in_function(rel, "do_ipv6_setsockopt",
+        "\t\tifindex = (__force int)ntohl((__force __be32)val);",
+        "\n#ifdef CONFIG_VPNHIDE\n"
+        f"\t\tif (vpnhide_should_hide_sock_ifindex(ifindex)) {{ {deny_unicast} }}\n"
+        "#endif\n", before=False, marker="vpnhide_should_hide_sock_ifindex(ifindex)")
+    text = read(rel)
+    start, end = function_span(text, "do_ipv6_setsockopt")
+    body = text[start:end]
+    marker = "vpnhide_should_hide_sock_ifindex(val)"
+    if marker not in body:
+        cstart = body.find("\tcase IPV6_MULTICAST_IF:")
+        cend = body.find("\n\tcase ", cstart + 1)
+        if cstart < 0 or cend < 0:
+            fail(f"{rel}:do_ipv6_setsockopt: cannot locate multicast option")
+        casebody = body[cstart:cend]
+        anchor = "\t\tif (val) {"
+        if casebody.count(anchor) != 1:
+            fail(f"{rel}:do_ipv6_setsockopt: missing multicast check anchor")
+        block = ("#ifdef CONFIG_VPNHIDE\n"
+                 f"\t\tif (vpnhide_should_hide_sock_ifindex(val)) {{ {deny_multicast} }}\n"
+                 "#endif\n")
+        casebody = casebody.replace(anchor, block + anchor, 1)
+        write(rel, text[:start] + body[:cstart] + casebody + body[cend:] + text[end:])
 
 
 def inject_socket() -> None:
@@ -553,7 +801,17 @@ def main() -> int:
         inject_address_paths()
         inject_socket_adjacent()
         inject_point_route()
+        inject_point_route6()
+        inject_point_index_queries()
+        inject_fdb_dump()
+        inject_ethtool_dump()
+        inject_tc_point_queries()
+        inject_stats_netconf()
+        inject_strict_address_dumps()
+        inject_ipv6_group_dumps()
+        inject_ipv6_point_addr()
         inject_socket_bind_index()
+        inject_ip_interface_options()
         inject_socket()
         inject_cmsg()
     except InjectError as exc:

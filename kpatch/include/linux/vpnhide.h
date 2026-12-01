@@ -37,6 +37,10 @@
 
 struct sk_buff *vpnhide_rewrite_getroute(struct sk_buff *skb, struct nlmsghdr *nlh);
 bool vpnhide_hidden_route_reply(struct sk_buff *skb);
+bool vpnhide_should_hide_ifindex(u32 ifindex);
+int vpnhide_point_query_error(const struct nlmsghdr *nlh);
+bool vpnhide_point_route_hidden(const struct nlmsghdr *nlh, bool ipv6);
+int vpnhide_netconf_missing_error(bool ipv6);
 bool vpnhide_should_hide_ioctl_name(const char *name);
 bool vpnhide_should_hide_ioctl(const struct net_device *dev);
 bool vpnhide_should_hide_ifconf(const struct net_device *dev);
@@ -45,6 +49,7 @@ bool vpnhide_should_hide_dev(const struct net_device *dev);
 bool vpnhide_should_hide_dev_hook(const struct net_device *dev, int hook);
 struct fib_rule;
 bool vpnhide_skip_fib_rule(struct sk_buff *skb, struct fib_rule *rule);
+#define VPNHIDE_HOOK_RTNL_FILL 2
 #define VPNHIDE_HOOK_INET_FILL 4
 #define VPNHIDE_HOOK_INET6_FILL 3
 #define VPNHIDE_HOOK_FIB_ROUTE 5
@@ -63,6 +68,8 @@ bool is_target_uid(void);
 /* ------------------------------------------------------------------ */
 
 bool vpnhide_deny_bind_index(struct sock *sk, int ifindex);
+bool vpnhide_should_hide_sock_ifindex(int ifindex);
+bool vpnhide_pktoptions_hidden(const void *control, size_t length);
 int  vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 				     VPNHIDE_SOCKPTR_T optval, unsigned int optlen);
 void vpnhide_getsockopt_post(struct socket *sock, int level, int optname,
