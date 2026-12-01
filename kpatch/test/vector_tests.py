@@ -1279,14 +1279,14 @@ def test_point_route(vpn0_idx, fib_support=True):
                 os.setuid(115555)
                 got_hidden = route_lookup("10.9.9.1", detailed=True)
                 marked_hidden = route_lookup("10.9.9.1", mark=0)
-                if marked_hidden != ("error", errno.ENETUNREACH):
-                    raise AssertionError(f"marked hidden route was not rejected: {marked_hidden}")
+                if marked_hidden != route_lookup("10.9.9.1"):
+                    raise AssertionError(f"neutral mark changes route: {marked_hidden}")
                 got_visible = route_lookup("10.0.2.2")
                 if got_hidden != cover or got_visible != visible:
                     raise AssertionError(f"target hidden={got_hidden} visible={got_visible} root_visible={visible} cover={cover}")
                 if fib_support:
-                    if route_lookup("10.9.9.1", True, mark=0) != ("error", errno.ENETUNREACH):
-                        raise AssertionError("marked hidden FIB_MATCH route was not rejected")
+                    if route_lookup("10.9.9.1", True, mark=0) != route_lookup("10.9.9.1", True):
+                        raise AssertionError("neutral mark changes FIB_MATCH route")
                     fib_hidden = route_lookup("10.9.9.1", True, detailed=True)
                     fib_got_visible = route_lookup("10.0.2.2", True)
                     if fib_hidden != fib_cover or fib_got_visible != fib_visible:

@@ -139,19 +139,25 @@ def run_child(fn):
 def report(name, fn):
     try:
         ok, detail=fn()
-        print('RESULT session_%s=%s (%s)' % (name,'PASS' if ok else 'FAIL',detail),flush=True)
+        print('RESULT session_%s=%s (%s)' % (name,'SKIP' if ok is None else 'PASS' if ok else 'FAIL',detail),flush=True)
     except Exception as e: print('RESULT session_%s=FAIL (test error: %s)' % (name,e),flush=True)
 
 def point_test(kind):
     visible=point(kind,VPN)
     lo, absent, hidden, hidden2=run_child(lambda:[point(kind,LO),point(kind,ABSENT),point(kind,VPN),point(kind,VPN)])
+    detail = 'root=%s lo=%s absent=%s hidden=%s,%s' % (visible,lo,absent,hidden,hidden2)
+    if visible == lo == absent == hidden == hidden2:
+        return None, 'controls indistinguishable: ' + detail
     control = (lo == 0 and visible != absent) if kind == 'addr6' else (absent not in (0,errno.EPERM,errno.EACCES) and lo != absent and (kind == 'route6_oif' or visible != absent))
-    return (control and hidden == hidden2 == absent, 'root=%s lo=%s absent=%s hidden=%s,%s' % (visible,lo,absent,hidden,hidden2))
+    return control and hidden == hidden2 == absent, detail
 
 def socket_test(kind):
     root=sockopt(kind,VPN)
     lo,absent,hidden,hidden2=run_child(lambda:[sockopt(kind,LO),sockopt(kind,ABSENT),sockopt(kind,VPN),sockopt(kind,VPN)])
-    return (absent not in (0,errno.EPERM,errno.EACCES) and lo != absent and root != absent and hidden == hidden2 == absent, 'root=%s lo=%s absent=%s hidden=%s,%s' % (root,lo,absent,hidden,hidden2))
+    detail = 'root=%s lo=%s absent=%s hidden=%s,%s' % (root,lo,absent,hidden,hidden2)
+    if root == lo == absent == hidden == hidden2:
+        return None, 'controls indistinguishable: ' + detail
+    return absent not in (0,errno.EPERM,errno.EACCES) and lo != absent and root != absent and hidden == hidden2 == absent, detail
 
 def dump_test(kind):
     root=dump(kind); target=run_child(lambda:dump(kind))

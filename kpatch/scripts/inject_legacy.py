@@ -413,6 +413,22 @@ def main() -> int:
         inject_filters(sys.argv[2])
         common.inject_address_paths()
         common.inject_point_route()
+        common.inject_point_route6()
+        common.inject_point_index_queries()
+        common.inject_tc_point_queries()
+        common.inject_stats_netconf()
+        common.inject_ipv6_group_dumps()
+        common.inject_strict_address_dumps(optional=True)
+        common.inject_ipv6_point_addr()
+        common.inject_ip_interface_options()
+        ethtool = common.ROOT / "net/ethtool/netlink.c"
+        if ethtool.is_file() and "ethnl_default_dumpit(" in ethtool.read_text():
+            common.inject_ethtool_dump()
+        rtnl = common.read("net/core/rtnetlink.c")
+        if "rtnl_fdb_dump(" in rtnl:
+            start, end = common.function_span(rtnl, "rtnl_fdb_dump")
+            if "cb->strict_check" in rtnl[start:end] and "\tif (br_idx) {" in rtnl[start:end]:
+                common.inject_fdb_dump()
         if uses_pre54_socket_layout(sys.argv[2]):
             inject_socket_adjacent_pre54()
         else:

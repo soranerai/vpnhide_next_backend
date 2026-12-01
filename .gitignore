@@ -52,3 +52,6 @@ scripts/vpnhide_next_private.code-workspace
 .claude
 vpn-table-probe
 vpnhide-upstream
+kmod/test/SESSION_FINDINGS.md
+kmod/test/.cache/socket-compat
+kpatch/scripts/__pycache__/

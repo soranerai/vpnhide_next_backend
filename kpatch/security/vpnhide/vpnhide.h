@@ -51,7 +51,9 @@ bool vpnhide_skip_fib_rule(struct sk_buff *skb, struct fib_rule *rule);
 #ifndef SO_TIMESTAMPING
 #define SO_TIMESTAMPING 37
 #endif
-#ifndef SO_BINDTOIFINDEX
+#ifdef SO_BINDTOIFINDEX
+#define VPNHIDE_NATIVE_SO_BINDTOIFINDEX 1
+#else
 #define SO_BINDTOIFINDEX 62
 #endif
 #ifndef SOF_TIMESTAMPING_TX_HARDWARE

@@ -64,6 +64,7 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 			}
 			break;
 		}
+#ifdef VPNHIDE_NATIVE_SO_BINDTOIFINDEX
 		case SO_BINDTOIFINDEX: {
 			int ifindex = 0;
 
@@ -72,12 +73,14 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 			if (VPNHIDE_COPY_FROM_SOCKPTR(&ifindex, optval,
 					      sizeof(ifindex)))
 				break;
-			if (ifindex && is_active_vpn_ifindex(ifindex)) {
-				record_kmod_intercept(uid, HOOK_SETSOCKOPT);
+			/* Some old kernels accept an absent positive index. Deny
+			 * unknown indices too, so a hidden interface is indistinguishable
+			 * from an absent one for a targeted caller. */
+			if (ifindex > 0 && vpnhide_deny_bind_index(sock->sk, ifindex))
 				return -ENODEV;
-			}
 			break;
 		}
+#endif /* VPNHIDE_NATIVE_SO_BINDTOIFINDEX */
 
 #endif
 
@@ -102,6 +105,49 @@ int vpnhide_setsockopt_sock(struct socket *sock, int level, int optname,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(vpnhide_setsockopt_sock);
+
+/* Used after IP protocol code has copied the option, before socket state
+ * changes. This avoids re-reading an attacker-controlled user buffer. */
+bool vpnhide_should_hide_sock_ifindex(int ifindex)
+{
+	uid_t uid = from_kuid(&init_user_ns, current_uid());
+
+	if (ifindex <= 0 || !is_hook_active(HOOK_SETSOCKOPT, uid) ||
+	    !is_target_uid_val(uid) || !is_active_vpn_ifindex(ifindex))
+		return false;
+	record_kmod_intercept(uid, HOOK_SETSOCKOPT);
+	return true;
+}
+EXPORT_SYMBOL_GPL(vpnhide_should_hide_sock_ifindex);
+
+bool vpnhide_pktoptions_hidden(const void *control, size_t length)
+{
+	const unsigned char *buf = control;
+	size_t offset = 0;
+
+	while (offset <= length && length - offset >= sizeof(struct cmsghdr)) {
+		struct cmsghdr hdr;
+		struct in6_pktinfo pkt;
+		size_t step;
+
+		memcpy(&hdr, buf + offset, sizeof(hdr));
+		if (hdr.cmsg_len < CMSG_LEN(0) || hdr.cmsg_len > length - offset)
+			break;
+		if (hdr.cmsg_level == IPPROTO_IPV6 &&
+		    (hdr.cmsg_type == IPV6_PKTINFO || hdr.cmsg_type == IPV6_2292PKTINFO) &&
+		    hdr.cmsg_len >= CMSG_LEN(sizeof(pkt))) {
+			memcpy(&pkt, buf + offset + CMSG_ALIGN(sizeof(hdr)), sizeof(pkt));
+			if (vpnhide_should_hide_sock_ifindex(pkt.ipi6_ifindex))
+				return true;
+		}
+		step = CMSG_ALIGN(hdr.cmsg_len);
+		if (step > length - offset)
+			break;
+		offset += step;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(vpnhide_pktoptions_hidden);
 
 /* Called where the kernel has already copied and resolved the bind request. */
 bool vpnhide_deny_bind_index(struct sock *sk, int ifindex)

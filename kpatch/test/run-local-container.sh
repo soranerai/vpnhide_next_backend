@@ -148,9 +148,15 @@ for KMI in "${KMIS[@]}"; do
     log_files+=("$LOG_FILE")
     echo "[kpatch] [$KMI] starting container (log: $LOG_FILE)…"
 
+    # Optionally provide cached guest packages for runs without guest network.
+    apk_args=()
+    if [ -n "${VPNHIDE_QEMU_APK_DIR:-}" ]; then
+        [ -d "$VPNHIDE_QEMU_APK_DIR" ] || { echo "ERROR: APK directory missing"; exit 1; }
+        apk_args=(-v "$VPNHIDE_QEMU_APK_DIR:/vpnhide-apks:ro" -e VPNHIDE_QEMU_APK_DIR=/vpnhide-apks)
+    fi
     # Run as root inside the container (no --userns=keep-id) so we can write
     # to /opt/qemu/linux which is owned by root in the image.
-    "$DOCKER_CMD" run --rm \
+    "$DOCKER_CMD" run --rm "${apk_args[@]}" \
         --memory "$BUILD_MEMORY" --memory-swap "$BUILD_MEMORY" \
         -v "$REPO:/repo:Z" \
         -w /repo \

@@ -154,6 +154,23 @@ ip_setup -6 addr add fd00:10::1/64 dev vpn1 2>/dev/null
 ip_setup rule add uidrange 115555-115555 table 199 2>/dev/null
 ip_setup rule add iif vpn0 table 200 2>/dev/null
 ip_setup rule add oif vpn0 table 201 2>/dev/null
+# Session vectors require Android-style fwmark rules and live anycast entries.
+# Run the same visibility probes on legacy kernels as a baseline as well.
+# Unsupported APIs must be reported explicitly by the individual vectors.
+SESSION_FINDINGS=1
+if [ "$SESSION_FINDINGS" -eq 1 ]; then
+    _vpn_index=$(cat /sys/class/net/vpn0/ifindex)
+    _lo_index=$(cat /sys/class/net/lo/ifindex)
+    ip_setup rule add priority 13000 fwmark 0xc007a/0xcffff table $((1000 + _vpn_index)) 2>/dev/null || echo "FWMARK_FIXTURE=FAIL"
+    ip_setup rule add priority 13000 fwmark 0xc007b/0xcffff table $((1000 + _lo_index)) 2>/dev/null || echo "FWMARK_CONTROL_FIXTURE=FAIL"
+    python3 -u -c 'import socket,struct,time
+s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+for name,addr in (("eth0","fd00:2::abcd"),("vpn0","fd00:9::abcd")):
+ s.setsockopt(socket.IPPROTO_IPV6,27,socket.inet_pton(socket.AF_INET6,addr)+struct.pack("=I",socket.if_nametoindex(name)))
+print("ANYCAST_FIXTURE=ready",flush=True)
+time.sleep(600)' >/tmp/anycast-fixture.log 2>&1 &
+    ANYCAST_PID=$!
+fi
 # Give the daemon time to detect vpn0 and push its ifindex to the kernel
 sleep 3
 
@@ -228,6 +245,23 @@ while read -r line; do
         "RESULT "*=FAIL*)  FAIL=$((FAIL + 1))  ;;
     esac
 done < /tmp/py_res.log
+
+if [ "$SESSION_FINDINGS" -eq 1 ]; then
+    python3 /session_findings_tests.py > /tmp/session_findings_res.log 2>&1
+    _session_rc=$?
+    cat /tmp/session_findings_res.log
+    if [ "$_session_rc" -ne 0 ] || ! grep -q '^RESULT session_' /tmp/session_findings_res.log; then
+        echo "RESULT session_runner=FAIL (exit=$_session_rc)"
+        FAIL=$((FAIL + 1))
+    fi
+    while read -r line; do
+        case "$line" in
+            "RESULT "*=PASS*) PASS=$((PASS + 1)) ;;
+            "RESULT "*=FAIL*) FAIL=$((FAIL + 1)) ;;
+        esac
+    done < /tmp/session_findings_res.log
+    kill "$ANYCAST_PID" 2>/dev/null
+fi
 
 if python3 /vector_tests.py --hook-masks; then
     echo "RESULT hook_masks=PASS"
