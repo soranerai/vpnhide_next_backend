@@ -51,13 +51,17 @@ The script checks the device KMI, builds the module, pushes it over ADB, and reb
 
 ### SUSFS path hiding
 
-The daemon registers active VPN interface paths through SUSFS
-`add_sus_path_loop`. This makes SUSFS re-apply the rules for each zygote-spawned
-non-root process and for dynamic interface paths. Registration is also
-repeated after an interface is recreated because SUSFS rules belong to the
-current filesystem objects. If SUSFS or its command binary is
-unavailable, the daemon continues operating and writes a rate-limited message
-to `daemon.log`; the remaining kmod hooks are unaffected.
+The daemon registers each active VPN interface path once through SUSFS
+`add_sus_path_loop` (`ksud susfs add-sus-path-loop` on SukiSU Nova) so GKI
+SUSFS re-applies the rule for newly spawned non-root processes. When an
+already-registered path is recreated or receives a new dynamic inode (for
+example under `/proc/sys/net/`), the daemon updates its cache entry in place
+and invokes `add_sus_path` (`add-sus-path`) instead of appending duplicate loop
+rules. Older `ksud` builds that only advertise `add-sus-path-loop` keep the
+initial loop registration without repeating loop appends. If SUSFS or its
+command binary is unavailable or fails, the daemon backs off, writes a
+rate-limited message to `daemon.log`, and leaves the remaining kmod hooks
+unaffected.
 
 ### NoMount path hiding
 

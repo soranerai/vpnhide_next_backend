@@ -128,6 +128,7 @@ def main() -> int:
     if is_tool_available("gcc"):
         iface_test_bin = ROOT_DIR / "kmod/test_iface_lists"
         daemon_test_bin = ROOT_DIR / "kmod/test/daemon_iface_test"
+        susfs_test_bin = ROOT_DIR / "kmod/test/daemon_susfs_test"
         try:
             run_command(
                 [
@@ -153,10 +154,22 @@ def main() -> int:
                 ]
             )
             run_command([str(daemon_test_bin)])
+            run_command(
+                [
+                    "gcc",
+                    "-O2",
+                    "-Wall",
+                    "-Werror",
+                    "-o",
+                    str(susfs_test_bin),
+                    "kmod/test/daemon_susfs_test.c",
+                ]
+            )
+            run_command([str(susfs_test_bin)])
         except subprocess.CalledProcessError:
             failed = True
         finally:
-            for test_bin in (iface_test_bin, daemon_test_bin):
+            for test_bin in (iface_test_bin, daemon_test_bin, susfs_test_bin):
                 if test_bin.exists():
                     test_bin.unlink()
     else:
