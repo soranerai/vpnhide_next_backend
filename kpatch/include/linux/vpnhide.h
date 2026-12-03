@@ -8,20 +8,28 @@
  * false/0/void so the compiler optimises the call sites away.
  */
 
-#ifdef CONFIG_VPNHIDE
-
+#include <linux/types.h>
 #include <linux/version.h>
-#include <linux/skbuff.h>
-#include <linux/netdevice.h>
-#include <linux/seq_file.h>
-#include <linux/bpf.h>
-#include <linux/socket.h>
-#include <linux/in.h>
-#include <linux/ipv6.h>
+
+/* Pointer-only API parameters do not need the subsystem type definitions. */
+struct msghdr;
+struct sk_buff;
+struct net_device;
+struct seq_file;
+struct socket;
+struct sockaddr;
+struct sock;
+struct bpf_map;
+union bpf_attr;
+struct in_pktinfo;
+struct in6_pktinfo;
+struct nlmsghdr;
+struct fib_rule;
 
 /* sockptr_t was introduced after the 5.4 kernel line.  Keep the public
  * call-site API source-compatible with pre-sockptr kernels. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+#include <linux/sockptr.h>
 #define VPNHIDE_SOCKPTR_T sockptr_t
 #define VPNHIDE_USER_SOCKPTR(p) USER_SOCKPTR(p)
 #define VPNHIDE_COPY_FROM_SOCKPTR(d, s, n) copy_from_sockptr((d), (s), (n))
@@ -30,6 +38,8 @@
 #define VPNHIDE_USER_SOCKPTR(p) (p)
 #define VPNHIDE_COPY_FROM_SOCKPTR(d, s, n) copy_from_user((d), (s), (n))
 #endif
+
+#ifdef CONFIG_VPNHIDE
 
 /* ------------------------------------------------------------------ */
 /* Netlink / routing                                                    */
@@ -47,7 +57,6 @@ bool vpnhide_should_hide_ifconf(const struct net_device *dev);
 bool vpnhide_should_hide_qdisc(const struct net_device *dev);
 bool vpnhide_should_hide_dev(const struct net_device *dev);
 bool vpnhide_should_hide_dev_hook(const struct net_device *dev, int hook);
-struct fib_rule;
 bool vpnhide_skip_fib_rule(struct sk_buff *skb, struct fib_rule *rule);
 #define VPNHIDE_HOOK_RTNL_FILL 2
 #define VPNHIDE_HOOK_INET_FILL 4
@@ -113,21 +122,6 @@ void vpnhide_bpf_lookup_batch(struct bpf_map *map,
 #endif
 
 #else /* !CONFIG_VPNHIDE */
-
-#include <linux/types.h>
-#include <linux/version.h>
-
-struct msghdr;
-struct sk_buff;
-struct net_device;
-struct seq_file;
-struct socket;
-struct sockaddr;
-struct sock;
-struct bpf_map;
-union bpf_attr;
-struct in_pktinfo;
-struct in6_pktinfo;
 
 static inline bool vpnhide_should_hide_dev(const struct net_device *d)
 	{ return false; }

@@ -17,6 +17,7 @@
 #include <linux/miscdevice.h>
 #include <linux/sort.h>
 #include <linux/vmalloc.h>
+#include <linux/ipv6.h>
 #include <linux/vpnhide.h>
 
 #include "vpnhide_uapi.h"
