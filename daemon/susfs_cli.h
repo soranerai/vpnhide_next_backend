@@ -35,7 +35,6 @@ struct susfs_exec_result {
 
 struct susfs_ksud_caps {
   bool checked;
-  bool has_loop;
   bool has_add;
   dev_t dev;
   ino_t ino;
@@ -61,12 +60,6 @@ static inline bool susfs_exec_triggers_shared_cooldown(
       (res->exit_code == ENOSPC || res->exit_code == 127))
     return true;
   return false;
-}
-
-static inline bool susfs_exec_outcome_unknown(
-    const struct susfs_exec_result *res) {
-  return res && (res->status == SUSFS_EXEC_TIMEOUT ||
-                 res->status == SUSFS_EXEC_SIGNALED);
 }
 
 static inline unsigned long long susfs_monotonic_ms(void) {
@@ -107,7 +100,6 @@ static inline void susfs_parse_ksud_help(const char *output,
                                          struct susfs_ksud_caps *caps) {
   if (!caps)
     return;
-  caps->has_loop = susfs_help_has_command(output, "add-sus-path-loop");
   caps->has_add = susfs_help_has_command(output, "add-sus-path");
 }
 

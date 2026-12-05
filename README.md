@@ -51,17 +51,16 @@ The script checks the device KMI, builds the module, pushes it over ADB, and reb
 
 ### SUSFS path hiding
 
-The daemon registers each active VPN interface path once through SUSFS
-`add_sus_path_loop` (`ksud susfs add-sus-path-loop` on SukiSU Nova) so GKI
-SUSFS re-applies the rule for newly spawned non-root processes. When an
-already-registered path is recreated or receives a new dynamic inode (for
-example under `/proc/sys/net/`), the daemon updates its cache entry in place
-and invokes `add_sus_path` (`add-sus-path`) instead of appending duplicate loop
-rules. Older `ksud` builds that only advertise `add-sus-path-loop` keep the
-initial loop registration without repeating loop appends. If SUSFS or its
-command binary is unavailable or fails, the daemon backs off, writes a
-rate-limited message to `daemon.log`, and leaves the remaining kmod hooks
-unaffected.
+The daemon uses plain `add_sus_path` (`ksud susfs add-sus-path` on SukiSU)
+and tracks the device and inode of each active VPN path. With SUSFS LKM Guard,
+it removes existing rules for a path through `/proc/susfs_path` before adding
+its current identity, and removes tracked rules when the path disappears or
+SUSFS hiding is disabled. This also removes rules for the same path installed
+by other components. Rules left for paths no longer tracked after a daemon
+restart cannot be identified reliably. Other SUSFS implementations may not
+support removing stale rules. A ksud that only supports the loop command cannot
+be used for path hiding. The daemon checks for changes periodically, so there
+can be a delay before a recreated path is hidden.
 
 ### NoMount path hiding
 
