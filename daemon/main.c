@@ -1,4 +1,5 @@
 #include "daemon.h"
+#include "singleton.h"
 
 int main(int argc, char **argv) {
   int fd, nl_fd, config_fd = -1, stats_fd = -1;
@@ -14,11 +15,22 @@ int main(int argc, char **argv) {
   char last_ipv6_linklocal[64];
   unsigned int last_ipv4_mtu = UINT_MAX;
   unsigned int last_ipv6_mtu = UINT_MAX;
-
-  file_hiding_set_config_path(config);
+  int singleton_fd;
 
   setbuf(stdout, NULL);
   setbuf(stderr, NULL);
+
+  singleton_fd = daemon_acquire_singleton();
+  if (singleton_fd < 0) {
+    if (errno == EADDRINUSE)
+      fprintf(stderr, "vpnhide-daemon: another instance is already running\n");
+    else
+      fprintf(stderr, "vpnhide-daemon: cannot acquire instance lock: %s\n",
+              strerror(errno));
+    return 1;
+  }
+
+  file_hiding_set_config_path(config);
 
   strcpy(last_ipv4, "none");
   strcpy(last_ipv6, "none");
@@ -71,9 +83,15 @@ int main(int argc, char **argv) {
     unsigned long parsed = strtoul(self_uid, &end, 10);
     if (end && *end == '\0' && parsed <= UINT_MAX) {
       stats_allowed_uid = (uid_t)parsed;
-      stats_fd = open_stats_socket(stats_allowed_uid);
     }
+  } else if (config) {
+    struct stat config_stat;
+    /* The boot launcher can run before PackageManager resolves the app UID. */
+    if (stat(config, &config_stat) == 0 && config_stat.st_uid >= 10000)
+      stats_allowed_uid = config_stat.st_uid;
   }
+  if (stats_allowed_uid != (uid_t)-1)
+    stats_fd = open_stats_socket(stats_allowed_uid);
   if (stats_fd < 0 && stats_allowed_uid != (uid_t)-1)
     fprintf(stderr, "vpnhide-daemon: statistics socket unavailable: %s\n",
             strerror(errno));
