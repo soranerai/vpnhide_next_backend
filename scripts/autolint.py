@@ -130,6 +130,7 @@ def main() -> int:
         daemon_test_bin = ROOT_DIR / "kmod/test/daemon_iface_test"
         susfs_test_bin = ROOT_DIR / "kmod/test/daemon_susfs_test"
         lifecycle_test_bin = ROOT_DIR / "kmod/test/daemon_susfs_lifecycle_test"
+        builtin_test_bin = ROOT_DIR / "kmod/test/daemon_susfs_builtin_test"
         try:
             run_command(
                 [
@@ -179,11 +180,24 @@ def main() -> int:
                 ]
             )
             run_command([str(lifecycle_test_bin)])
+            run_command(
+                [
+                    "gcc",
+                    "-O2",
+                    "-Wall",
+                    "-Werror",
+                    "-o",
+                    str(builtin_test_bin),
+                    "kmod/test/daemon_susfs_builtin_test.c",
+                ]
+            )
+            run_command([str(builtin_test_bin)])
         except subprocess.CalledProcessError:
             failed = True
         finally:
             for test_bin in (
-                iface_test_bin, daemon_test_bin, susfs_test_bin, lifecycle_test_bin
+                iface_test_bin, daemon_test_bin, susfs_test_bin, lifecycle_test_bin,
+                builtin_test_bin,
             ):
                 if test_bin.exists():
                     test_bin.unlink()

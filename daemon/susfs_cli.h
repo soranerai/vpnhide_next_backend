@@ -36,6 +36,7 @@ struct susfs_exec_result {
 struct susfs_ksud_caps {
   bool checked;
   bool has_add;
+  bool has_loop;
   dev_t dev;
   ino_t ino;
   time_t mtime_sec;
@@ -101,6 +102,7 @@ static inline void susfs_parse_ksud_help(const char *output,
   if (!caps)
     return;
   caps->has_add = susfs_help_has_command(output, "add-sus-path");
+  caps->has_loop = susfs_help_has_command(output, "add-sus-path-loop");
 }
 
 /* Execute argv[0] with optional non-blocking stdout/stderr capture and a single

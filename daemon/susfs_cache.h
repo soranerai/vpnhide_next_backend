@@ -15,6 +15,7 @@ struct susfs_active_entry {
   ino_t ino;
   uint64_t seen_gen;
   bool valid;
+  bool lkm;
 };
 
 struct susfs_cache {

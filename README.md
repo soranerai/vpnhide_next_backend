@@ -51,16 +51,22 @@ The script checks the device KMI, builds the module, pushes it over ADB, and reb
 
 ### SUSFS path hiding
 
-The daemon uses plain `add_sus_path` (`ksud susfs add-sus-path` on SukiSU)
-and tracks the device and inode of each active VPN path. With SUSFS LKM Guard,
-it removes existing rules for a path through `/proc/susfs_path` before adding
-its current identity, and removes tracked rules when the path disappears or
-SUSFS hiding is disabled. This also removes rules for the same path installed
+The daemon tracks the device and inode of each active VPN path. With SUSFS LKM
+Guard, it removes existing rules for a path through `/proc/susfs_path` before
+adding its current identity, and removes tracked rules when the path disappears
+or SUSFS hiding is disabled. This also removes rules for the same path installed
 by other components. Rules left for paths no longer tracked after a daemon
-restart cannot be identified reliably. Other SUSFS implementations may not
-support removing stale rules. A ksud that only supports the loop command cannot
-be used for path hiding. The daemon checks for changes periodically, so there
-can be a delay before a recreated path is hidden.
+restart cannot be identified reliably.
+
+For built-in SUSFS, the daemon registers each path once per boot with
+`add_sus_path_loop`, then uses `add_sus_path` when available to mark the current
+inode immediately and on changes. A boot-scoped journal is written before the
+loop command to prevent duplicate registrations across daemon restarts. If the
+command's outcome is uncertain, it is not retried during the same boot; an
+ordinary add is still attempted when supported. A loop-only ksud cannot refresh
+the inode directly. Rules registered before this journal existed are not known
+to it; a reboot clears the previous kernel state. Polling can leave a short
+window before a changed inode is marked.
 
 ### NoMount path hiding
 

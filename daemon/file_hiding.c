@@ -1,15 +1,22 @@
 #include "daemon.h"
 #include "susfs_cache.h"
 #include "susfs_cli.h"
+#include "susfs_history.h"
 
 static void susfs_log_error(const char *format, ...);
 
-/* Track current identities and reconcile stale rules through the LKM control
- * node when available. Never register persistent SUSFS loop rules. */
+/* LKM rules are reconciled directly; built-in SUSFS uses a boot-scoped
+ * write-ahead journal to avoid registering a loop path twice. */
 #define SUSFS_MAX_PATHS (MAX_ACTIVE_VPNS * 8)
 #define SUSFS_MAX_SNAPSHOT_PATHS (MAX_ACTIVE_VPNS * 7)
 #define SUSFS_RETRY_LOG_MS (60ULL * 1000ULL)
 #define SUSFS_CMD_TIMEOUT_MS 2000ULL
+#ifndef SUSFS_LOOP_JOURNAL
+#define SUSFS_LOOP_JOURNAL "/data/adb/vpnhide_kmod/susfs_loop_history"
+#endif
+#ifndef SUSFS_BOOT_ID_FILE
+#define SUSFS_BOOT_ID_FILE "/proc/sys/kernel/random/boot_id"
+#endif
 
 static struct susfs_active_entry susfs_active_slots[SUSFS_MAX_PATHS];
 static struct susfs_cache susfs_cache;
@@ -28,6 +35,13 @@ static const char *ksud_tool;
 static struct susfs_ksud_caps ksud_caps;
 static unsigned long long susfs_last_error_log;
 static unsigned long long susfs_cooldown_until_ms;
+static unsigned long long susfs_lkm_io_retry_ms;
+static unsigned long long susfs_lkm_add_retry_ms;
+static unsigned long long susfs_loop_retry_ms;
+static bool susfs_lkm_seen;
+static bool susfs_lkm_node_valid;
+static dev_t susfs_lkm_node_dev;
+static ino_t susfs_lkm_node_ino;
 static const char *susfs_config_path;
 static struct susfs_file_hiding_mode file_hiding_mode = {
     .susfs_hook_enabled = true,
@@ -186,7 +200,7 @@ static const char *susfs_find_ksud_tool(bool *has_plain_add,
 
   if (ksud_tool && strcmp(ksud_tool, candidate) == 0 &&
       susfs_ksud_caps_match_stat(&ksud_caps, &st)) {
-    if (ksud_caps.has_add) {
+    if (ksud_caps.has_add || ksud_caps.has_loop) {
       if (has_plain_add)
         *has_plain_add = ksud_caps.has_add;
       return ksud_tool;
@@ -218,7 +232,7 @@ static const char *susfs_find_ksud_tool(bool *has_plain_add,
   ksud_caps.mtime_sec = st.st_mtime;
   susfs_parse_ksud_help(output, &ksud_caps);
 
-  if (ksud_caps.has_add) {
+  if (ksud_caps.has_add || ksud_caps.has_loop) {
     if (has_plain_add)
       *has_plain_add = ksud_caps.has_add;
     return ksud_tool;
@@ -241,20 +255,20 @@ static void susfs_log_error(const char *format, ...) {
 }
 
 static struct susfs_exec_result
-susfs_exec_action(const char *tool, bool use_ksud, const char *path) {
+susfs_exec_action(const char *tool, bool use_ksud, bool loop, const char *path) {
   char *argv[5];
   const char *subcmd;
   struct susfs_exec_result res;
 
   if (use_ksud) {
-    subcmd = "add-sus-path";
+    subcmd = loop ? "add-sus-path-loop" : "add-sus-path";
     argv[0] = (char *)tool;
     argv[1] = (char *)"susfs";
     argv[2] = (char *)subcmd;
     argv[3] = (char *)path;
     argv[4] = NULL;
   } else {
-    subcmd = "add_sus_path";
+    subcmd = loop ? "add_sus_path_loop" : "add_sus_path";
     argv[0] = (char *)tool;
     argv[1] = (char *)subcmd;
     argv[2] = (char *)path;
@@ -356,16 +370,79 @@ static int susfs_lkm_command(const char *verb, const char *path) {
   return 0;
 }
 
+static bool susfs_lkm_available(void) {
+  struct stat st;
+  size_t i;
+
+  if (susfs_stat_path("/proc/susfs_path", &st) < 0) {
+    /* A loaded guard with a temporarily absent/disabled node is not GKI. */
+    if (access("/sys/module/susfs_guard_lkm", F_OK) == 0)
+      susfs_lkm_seen = true;
+    susfs_lkm_node_valid = false;
+    return false;
+  }
+  if (!susfs_lkm_node_valid || st.st_dev != susfs_lkm_node_dev ||
+      st.st_ino != susfs_lkm_node_ino) {
+    for (i = 0; i < susfs_cache.active_cap; i++) {
+      struct susfs_active_entry *entry = &susfs_cache.active[i];
+      if (entry->valid) {
+        entry->dev = 0;
+        entry->ino = 0;
+      }
+    }
+    susfs_lkm_io_retry_ms = 0;
+    susfs_lkm_add_retry_ms = 0;
+  }
+  susfs_lkm_node_dev = st.st_dev;
+  susfs_lkm_node_ino = st.st_ino;
+  susfs_lkm_node_valid = true;
+  susfs_lkm_seen = true;
+  return true;
+}
+
+static void susfs_lkm_failed(const char *action, const char *path) {
+  int error = errno;
+  unsigned long long retry = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
+
+  susfs_log_error("cannot %s SUSFS rule for %s: %s", action, path,
+                  strerror(error));
+  if (!strcmp(action, "add") && error == ENOSPC)
+    susfs_lkm_add_retry_ms = retry;
+  else
+    susfs_lkm_io_retry_ms = retry;
+}
+
+static int susfs_read_boot_id(char *boot, size_t size) {
+  FILE *fp = fopen(SUSFS_BOOT_ID_FILE, "r");
+  if (!fp)
+    return -1;
+  if (!fgets(boot, (int)size, fp)) {
+    fclose(fp);
+    return -1;
+  }
+  fclose(fp);
+  boot[strcspn(boot, "\r\n")] = '\0';
+  if (!boot[0]) {
+    errno = EINVAL;
+    return -1;
+  }
+  return 0;
+}
+
 static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
   static char snapshot_paths[SUSFS_MAX_SNAPSHOT_PATHS][PATH_MAX];
   size_t snapshot_count = 0, i;
   int vpn_i;
   bool active = susfs_mode_is_susfs_active(&file_hiding_mode);
-  bool lkm = access("/proc/susfs_path", F_OK) == 0;
+  bool lkm;
+  unsigned long long now;
   const char *tool = NULL;
   bool use_ksud = false, tool_resolved = false, skip_cli = false;
+  bool has_plain_add = true, has_loop = true;
 
   susfs_ensure_cache_init();
+  lkm = susfs_lkm_available();
+  now = daemon_get_time_ms();
   susfs_cache_begin_sync(&susfs_cache);
   if (active) {
     for (vpn_i = 0; vpn_i < vpns->count && vpn_i < MAX_ACTIVE_VPNS; vpn_i++)
@@ -387,10 +464,13 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
       missing = errno == ENOENT || errno == ENOTDIR;
     if (!missing)
       continue;
-    if (lkm && susfs_lkm_command("del", entry->path) < 0) {
-      susfs_log_error("cannot delete SUSFS rule for %s: %s", entry->path,
-                      strerror(errno));
-      continue;
+    if (entry->lkm) {
+      if (!lkm || now < susfs_lkm_io_retry_ms)
+        continue;
+      if (susfs_lkm_command("del", entry->path) < 0) {
+        susfs_lkm_failed("delete", entry->path);
+        continue;
+      }
     }
     entry->valid = false;
   }
@@ -400,12 +480,14 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
     struct stat st, post_st;
     struct susfs_active_entry *existing;
     struct susfs_exec_result res;
-    bool has_plain_add = false, probe_failed = false;
+    bool probe_failed = false;
+    bool loop_pending = false;
 
     if (susfs_stat_path(path, &st) < 0)
       continue;
     existing = susfs_cache_find_active(&susfs_cache, path);
-    if (existing && existing->dev == st.st_dev && existing->ino == st.st_ino)
+    if (existing && existing->lkm == lkm && existing->dev == st.st_dev &&
+        existing->ino == st.st_ino)
       continue;
     if (skip_cli)
       continue;
@@ -421,20 +503,26 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
     }
 
     if (lkm) {
+      /* Retain cleanup ownership even when the first delete fails. */
+      susfs_cache_upsert_active(&susfs_cache, path, 0, 0);
+      existing = susfs_cache_find_active(&susfs_cache, path);
+      existing->lkm = true;
+      if (now < susfs_lkm_io_retry_ms || now < susfs_lkm_add_retry_ms)
+        continue;
       /* Remove old identities and rules left by earlier daemon versions. */
       if (susfs_lkm_command("del", path) < 0) {
-        susfs_log_error("cannot delete SUSFS rule for %s: %s", path,
-                        strerror(errno));
+        susfs_lkm_failed("delete", path);
         continue;
       }
-      /* Keep a retryable record even if add succeeds but its result is lost. */
-      susfs_cache_upsert_active(&susfs_cache, path, 0, 0);
       if (susfs_lkm_command("add", path) < 0) {
-        susfs_log_error("cannot add SUSFS rule for %s: %s", path,
-                        strerror(errno));
+        susfs_lkm_failed("add", path);
         continue;
       }
     } else {
+      /* A previously observed LKM may return; do not lose its pending rules
+       * or accidentally add through a different backend in the meantime. */
+      if (susfs_lkm_seen)
+        continue;
       if (!tool_resolved) {
         if (susfs_cooldown_until_ms &&
             daemon_get_time_ms() < susfs_cooldown_until_ms) {
@@ -445,24 +533,61 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
         if (!tool) {
           tool = susfs_find_ksud_tool(&has_plain_add, &probe_failed);
           use_ksud = tool != NULL;
+          has_loop = ksud_caps.has_loop;
         }
         tool_resolved = true;
         if (!tool) {
           if (!probe_failed)
-            susfs_log_error("no SUSFS tool with add-sus-path support");
+            susfs_log_error("no SUSFS tool with path hiding support");
           susfs_cooldown_until_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
           skip_cli = true;
           continue;
         }
       }
-      res = susfs_exec_action(tool, use_ksud, path);
-      if (res.status != SUSFS_EXEC_OK) {
-        if (susfs_exec_triggers_shared_cooldown(&res)) {
-          susfs_cooldown_until_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
-          skip_cli = true;
+      if (has_loop) {
+        char boot[80];
+        int reserved = -1;
+        if (now < susfs_loop_retry_ms)
+          continue;
+        if (susfs_read_boot_id(boot, sizeof(boot)) == 0)
+          reserved = susfs_history_reserve(SUSFS_LOOP_JOURNAL, boot, path);
+        if (reserved < 0) {
+          susfs_log_error("cannot reserve SUSFS loop history for %s: %s", path,
+                          strerror(errno));
+          susfs_loop_retry_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
+          loop_pending = true;
+          if (!has_plain_add)
+            continue;
+        } else if (reserved > 0) {
+          res = susfs_exec_action(tool, use_ksud, true, path);
+          if (res.status != SUSFS_EXEC_OK) {
+            /* A child may have registered the rule before failing. Only a
+             * failed fork guarantees the kernel was never called. */
+            if (res.status == SUSFS_EXEC_FORK_FAILED)
+              (void)susfs_history_cancel(SUSFS_LOOP_JOURNAL, boot, path);
+            if (susfs_exec_triggers_shared_cooldown(&res)) {
+              susfs_cooldown_until_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
+              skip_cli = true;
+            }
+          }
         }
+      }
+      if (has_plain_add && !skip_cli) {
+        res = susfs_exec_action(tool, use_ksud, false, path);
+        if (res.status != SUSFS_EXEC_OK) {
+          if (susfs_exec_triggers_shared_cooldown(&res)) {
+            susfs_cooldown_until_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
+            skip_cli = true;
+          }
+          continue;
+        }
+      } else if (skip_cli || !has_loop) {
         continue;
       }
+      susfs_cache_upsert_active(&susfs_cache, path, 0, 0);
+      susfs_cache_find_active(&susfs_cache, path)->lkm = false;
+      if (loop_pending)
+        continue;
     }
     susfs_cooldown_until_ms = 0;
     if (susfs_stat_path(path, &post_st) == 0 && post_st.st_dev == st.st_dev &&

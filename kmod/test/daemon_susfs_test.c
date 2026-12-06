@@ -9,6 +9,34 @@
 
 #include "../../daemon/susfs_cache.h"
 #include "../../daemon/susfs_cli.h"
+#define SUSFS_HISTORY_MAX_LOOPS 2
+#include "../../daemon/susfs_history.h"
+
+static void test_loop_history(void) {
+  char dir[] = "/tmp/vpnhide-history-XXXXXX";
+  char file[PATH_MAX];
+  FILE *fp;
+
+  assert(mkdtemp(dir));
+  assert(snprintf(file, sizeof(file), "%s/history", dir) > 0);
+  assert(susfs_history_reserve(file, "boot-a", "/path/a") == 1);
+  assert(susfs_history_reserve(file, "boot-a", "/path/a") == 0);
+  assert(susfs_history_reserve(file, "boot-a", "/path/b") == 1);
+  assert(susfs_history_reserve(file, "boot-b", "/path/a") == 1);
+  assert(susfs_history_cancel(file, "boot-a", "/path/a") == 0);
+  assert(susfs_history_reserve(file, "boot-a", "/path/a") == 1);
+  assert(susfs_history_reserve(file, "boot-b", "/path/a") == 0);
+  assert(susfs_history_reserve(file, "boot-a", "/path/c") < 0 &&
+         errno == ENOSPC);
+  assert(susfs_history_reserve(file, "boot-a", "/bad\npath") < 0);
+  fp = fopen(file, "a");
+  assert(fp && fputs("partial", fp) >= 0 && fclose(fp) == 0);
+  assert(susfs_history_reserve(file, "boot-a", "/path/c") < 0);
+  assert(unlink(file) == 0);
+  assert(rmdir(dir) == 0);
+  assert(susfs_history_reserve("/nonexistent-dir/journal", "boot-a",
+                               "/path/a") < 0);
+}
 
 static void test_config_modes(void) {
   struct susfs_file_hiding_mode mode = {.susfs_hook_enabled = true};
@@ -38,6 +66,7 @@ static void test_ksud_help_and_failure_classification(void) {
   susfs_parse_ksud_help("Commands:\n  add-sus-path-loop  Add loop path\n",
                         &caps);
   assert(!caps.has_add);
+  assert(caps.has_loop);
 
   /* Both commands advertised. */
   memset(&caps, 0, sizeof(caps));
@@ -45,6 +74,7 @@ static void test_ksud_help_and_failure_classification(void) {
       "Commands:\n  add-sus-path       Add path\n  add-sus-path-loop  Add loop\n",
       &caps);
   assert(caps.has_add);
+  assert(caps.has_loop);
 
   /* Substring inside another token must not match. */
   memset(&caps, 0, sizeof(caps));
@@ -144,6 +174,7 @@ static void test_subprocess_runner(void) {
 }
 
 int main(void) {
+  test_loop_history();
   test_config_modes();
   test_ksud_help_and_failure_classification();
   test_subprocess_runner();
