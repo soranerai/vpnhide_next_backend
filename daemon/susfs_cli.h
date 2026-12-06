@@ -23,6 +23,7 @@ enum susfs_exec_status {
   SUSFS_EXEC_NONZERO = -4,
   SUSFS_EXEC_SIGNALED = -5,
   SUSFS_EXEC_PIPE_FAILED = -6,
+  SUSFS_EXEC_EXEC_FAILED = -7,
 };
 
 struct susfs_exec_result {
@@ -35,8 +36,8 @@ struct susfs_exec_result {
 
 struct susfs_ksud_caps {
   bool checked;
-  bool has_loop;
   bool has_add;
+  bool has_loop;
   dev_t dev;
   ino_t ino;
   time_t mtime_sec;
@@ -55,18 +56,13 @@ static inline bool susfs_exec_triggers_shared_cooldown(
   if (res->status == SUSFS_EXEC_TIMEOUT ||
       res->status == SUSFS_EXEC_FORK_FAILED ||
       res->status == SUSFS_EXEC_WAIT_FAILED ||
-      res->status == SUSFS_EXEC_PIPE_FAILED)
+      res->status == SUSFS_EXEC_PIPE_FAILED ||
+      res->status == SUSFS_EXEC_EXEC_FAILED)
     return true;
   if (res->status == SUSFS_EXEC_NONZERO &&
       (res->exit_code == ENOSPC || res->exit_code == 127))
     return true;
   return false;
-}
-
-static inline bool susfs_exec_outcome_unknown(
-    const struct susfs_exec_result *res) {
-  return res && (res->status == SUSFS_EXEC_TIMEOUT ||
-                 res->status == SUSFS_EXEC_SIGNALED);
 }
 
 static inline unsigned long long susfs_monotonic_ms(void) {
@@ -107,8 +103,8 @@ static inline void susfs_parse_ksud_help(const char *output,
                                          struct susfs_ksud_caps *caps) {
   if (!caps)
     return;
-  caps->has_loop = susfs_help_has_command(output, "add-sus-path-loop");
   caps->has_add = susfs_help_has_command(output, "add-sus-path");
+  caps->has_loop = susfs_help_has_command(output, "add-sus-path-loop");
 }
 
 /* Execute argv[0] with optional non-blocking stdout/stderr capture and a single
@@ -118,6 +114,7 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
                unsigned long long timeout_ms) {
   struct susfs_exec_result res;
   int pipefd[2] = {-1, -1};
+  int execfd[2] = {-1, -1};
   bool capture = (out_buf != NULL && out_size > 0);
   pid_t pid;
   unsigned long long deadline;
@@ -128,11 +125,26 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
   bool saw_eof = false;
 
   memset(&res, 0, sizeof(res));
+  if (pipe(execfd) < 0) {
+    res.status = SUSFS_EXEC_PIPE_FAILED;
+    res.err_no = errno;
+    return res;
+  }
+  if (fcntl(execfd[1], F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(execfd[0], F_SETFL, O_NONBLOCK) < 0) {
+    res.status = SUSFS_EXEC_PIPE_FAILED;
+    res.err_no = errno;
+    close(execfd[0]);
+    close(execfd[1]);
+    return res;
+  }
   if (capture) {
     out_buf[0] = '\0';
     if (pipe(pipefd) < 0) {
       res.status = SUSFS_EXEC_PIPE_FAILED;
       res.err_no = errno;
+      close(execfd[0]);
+      close(execfd[1]);
       return res;
     }
     int flags = fcntl(pipefd[0], F_GETFL, 0);
@@ -141,6 +153,8 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
       res.err_no = errno;
       close(pipefd[0]);
       close(pipefd[1]);
+      close(execfd[0]);
+      close(execfd[1]);
       return res;
     }
   }
@@ -149,6 +163,8 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
   if (pid < 0) {
     res.status = SUSFS_EXEC_FORK_FAILED;
     res.err_no = errno;
+    close(execfd[0]);
+    close(execfd[1]);
     if (capture) {
       close(pipefd[0]);
       close(pipefd[1]);
@@ -157,6 +173,7 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
   }
 
   if (pid == 0) {
+    close(execfd[0]);
     if (capture) {
       close(pipefd[0]);
       dup2(pipefd[1], STDOUT_FILENO);
@@ -164,8 +181,15 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
       close(pipefd[1]);
     }
     execv(argv[0], argv);
+    int exec_errno = errno;
+    ssize_t written;
+    do {
+      written = write(execfd[1], &exec_errno, sizeof(exec_errno));
+    } while (written < 0 && errno == EINTR);
     _exit(127);
   }
+
+  close(execfd[1]);
 
   if (capture)
     close(pipefd[1]);
@@ -287,6 +311,19 @@ susfs_run_argv(char *const argv[], char *out_buf, size_t out_size,
       res.truncated = true;
   }
 
+  {
+    int exec_errno;
+    ssize_t n;
+    do {
+      n = read(execfd[0], &exec_errno, sizeof(exec_errno));
+    } while (n < 0 && errno == EINTR);
+    close(execfd[0]);
+    if (n == sizeof(exec_errno)) {
+      res.status = SUSFS_EXEC_EXEC_FAILED;
+      res.err_no = exec_errno;
+      return res;
+    }
+  }
   if (timed_out) {
     res.status = SUSFS_EXEC_TIMEOUT;
     return res;

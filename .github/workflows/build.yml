@@ -9,6 +9,8 @@ on:
       - '.github/workflows/build.yml'
       - 'kmod/**'
       - 'kpatch/**'
+      - 'daemon/**'
+      - 'scripts/autolint.py'
       - 'scripts/build_lib.py'
   workflow_dispatch:
 
@@ -17,6 +19,21 @@ permissions:
   packages: read
 
 jobs:
+  host-tests:
+    name: Host regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run host regression tests
+        run: |
+          set -eu
+          for test in kmod/test_iface_lists.c kmod/test/daemon_iface_test.c \
+                      kmod/test/daemon_susfs_test.c kmod/test/daemon_susfs_lifecycle_test.c \
+                      kmod/test/daemon_susfs_builtin_test.c; do
+            gcc -O2 -Wall -Werror "$test" -o /tmp/vpnhide-host-test
+            /tmp/vpnhide-host-test
+          done
+
   build-host:
     name: Build Android host binaries
     runs-on: ubuntu-latest
@@ -298,7 +315,7 @@ jobs:
     # A release is immutable between tags. Branch pushes still run the build
     # and runtime checks above, but must never overwrite a published release.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-host, build-bridge, build-kmod, kmod-qemu, kpatch-qemu, kpatch-qemu-legacy]
+    needs: [host-tests, build-host, build-bridge, build-kmod, kmod-qemu, kpatch-qemu, kpatch-qemu-legacy]
     runs-on: ubuntu-latest
     permissions:
       contents: write
