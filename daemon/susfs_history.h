@@ -21,6 +21,7 @@ static inline int susfs_history_reserve(const char *file, const char *boot,
   char line[PATH_MAX + 128], prefix[128];
   FILE *fp;
   bool found = false;
+  bool old_partial = false;
   size_t active = 0;
   int prefix_len;
 
@@ -41,9 +42,16 @@ static inline int susfs_history_reserve(const char *file, const char *boot,
   while (fgets(line, sizeof(line), fp)) {
     size_t len = strlen(line);
     if (!len || line[len - 1] != '\n') {
-      fclose(fp);
-      errno = EINVAL;
-      return -1;
+      /* An incomplete record for this boot could have preceded a successful
+       * kernel call. Older boots cannot affect the current kernel state. */
+      if (!len || !strncmp(line, prefix, (size_t)prefix_len) ||
+          (len < (size_t)prefix_len && !strncmp(line, prefix, len))) {
+        fclose(fp);
+        errno = EINVAL;
+        return -1;
+      }
+      old_partial = true;
+      break;
     }
     line[len - 1] = '\0';
     if (!strncmp(line, prefix, (size_t)prefix_len)) {
@@ -73,6 +81,12 @@ static inline int susfs_history_reserve(const char *file, const char *boot,
   if (active >= SUSFS_HISTORY_MAX_LOOPS) {
     fclose(fp);
     errno = ENOSPC;
+    return -1;
+  }
+  if (old_partial && fputc('\n', fp) == EOF) {
+    int saved = errno;
+    fclose(fp);
+    errno = saved;
     return -1;
   }
   if (fprintf(fp, "%s + %s\n", boot, path) < 0 || fflush(fp) ||

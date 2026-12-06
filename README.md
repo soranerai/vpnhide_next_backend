@@ -56,7 +56,9 @@ Guard, it removes existing rules for a path through `/proc/susfs_path` before
 adding its current identity, and removes tracked rules when the path disappears
 or SUSFS hiding is disabled. This also removes rules for the same path installed
 by other components. Rules left for paths no longer tracked after a daemon
-restart cannot be identified reliably.
+restart cannot be identified reliably. If Guard is loaded without exposing its
+control node, the daemon falls back to plain add through an available SUSFS
+command; stale Guard rules cannot be removed through that fallback.
 
 For built-in SUSFS, the daemon registers each path once per boot with
 `add_sus_path_loop`, then uses `add_sus_path` when available to mark the current

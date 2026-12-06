@@ -30,8 +30,9 @@ static void test_loop_history(void) {
          errno == ENOSPC);
   assert(susfs_history_reserve(file, "boot-a", "/bad\npath") < 0);
   fp = fopen(file, "a");
-  assert(fp && fputs("partial", fp) >= 0 && fclose(fp) == 0);
+  assert(fp && fputs("boot-a + /partial", fp) >= 0 && fclose(fp) == 0);
   assert(susfs_history_reserve(file, "boot-a", "/path/c") < 0);
+  assert(susfs_history_reserve(file, "boot-c", "/path/c") == 1);
   assert(unlink(file) == 0);
   assert(rmdir(dir) == 0);
   assert(susfs_history_reserve("/nonexistent-dir/journal", "boot-a",
@@ -165,12 +166,15 @@ static void test_subprocess_runner(void) {
   assert(res.status == SUSFS_EXEC_TIMEOUT);
   assert(elapsed < 1000);
 
-  /* Missing binary returns exit 127 and triggers shared cooldown. */
+  /* Distinguish exec failure from a successfully executed command exiting 127. */
   char *missing_argv[] = {"/nonexistent/vpnhide_missing_cli", NULL};
   res = susfs_run_argv(missing_argv, NULL, 0, 1000);
-  assert(res.status == SUSFS_EXEC_NONZERO);
-  assert(res.exit_code == 127);
+  assert(res.status == SUSFS_EXEC_EXEC_FAILED);
+  assert(res.err_no == ENOENT);
   assert(susfs_exec_triggers_shared_cooldown(&res));
+  char *exit127_argv[] = {"/bin/sh", "-c", "exit 127", NULL};
+  res = susfs_run_argv(exit127_argv, NULL, 0, 1000);
+  assert(res.status == SUSFS_EXEC_NONZERO && res.exit_code == 127);
 }
 
 int main(void) {

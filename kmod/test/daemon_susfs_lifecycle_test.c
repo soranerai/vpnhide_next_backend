@@ -143,12 +143,15 @@ int main(void) {
 
   /* A failed first delete is also retained if the path then disappears. */
   present = 1;
+  rule = 1;
   fail_del = 1;
   susfs_sync_interfaces(&vpns);
   present = 0;
   fail_del = 0;
   clock_ms += 60001;
+  int deletes_before_recovery = dels;
   susfs_sync_interfaces(&vpns);
+  assert(dels == deletes_before_recovery + 1 && rule == 0);
   assert(susfs_cache_find_active(&susfs_cache, target) == NULL);
 
   /* ENOSPC backs off additions without suppressing later deletions. */
@@ -162,5 +165,19 @@ int main(void) {
   int delete_attempts = dels;
   susfs_sync_interfaces(&vpns);
   assert(dels == delete_attempts + 1);
+
+  /* Path-specific errors do not stop unrelated paths. */
+  susfs_lkm_io_retry_ms = 0;
+  susfs_lkm_open_failed = false;
+  errno = ENOENT;
+  susfs_lkm_failed("add", target);
+  assert(susfs_lkm_io_retry_ms == 0);
+  errno = EINVAL;
+  susfs_lkm_failed("add", target);
+  assert(susfs_lkm_io_retry_ms == 0);
+  susfs_lkm_open_failed = true;
+  errno = ENOENT;
+  susfs_lkm_failed("add", target);
+  assert(susfs_lkm_io_retry_ms > clock_ms);
   return 0;
 }

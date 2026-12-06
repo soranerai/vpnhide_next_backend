@@ -42,6 +42,7 @@ static bool susfs_lkm_seen;
 static bool susfs_lkm_node_valid;
 static dev_t susfs_lkm_node_dev;
 static ino_t susfs_lkm_node_ino;
+static bool susfs_lkm_open_failed;
 static const char *susfs_config_path;
 static struct susfs_file_hiding_mode file_hiding_mode = {
     .susfs_hook_enabled = true,
@@ -351,13 +352,16 @@ static int susfs_lkm_command(const char *verb, const char *path) {
   ssize_t written;
 
   length = snprintf(command, sizeof(command), "%s %s\n", verb, path);
+  susfs_lkm_open_failed = false;
   if (length < 0 || (size_t)length >= sizeof(command)) {
     errno = ENAMETOOLONG;
     return -1;
   }
   fd = open("/proc/susfs_path", O_WRONLY | O_CLOEXEC);
-  if (fd < 0)
+  if (fd < 0) {
+    susfs_lkm_open_failed = true;
     return -1;
+  }
   do {
     written = write(fd, command, (size_t)length);
   } while (written < 0 && errno == EINTR);
@@ -375,9 +379,6 @@ static bool susfs_lkm_available(void) {
   size_t i;
 
   if (susfs_stat_path("/proc/susfs_path", &st) < 0) {
-    /* A loaded guard with a temporarily absent/disabled node is not GKI. */
-    if (access("/sys/module/susfs_guard_lkm", F_OK) == 0)
-      susfs_lkm_seen = true;
     susfs_lkm_node_valid = false;
     return false;
   }
@@ -408,7 +409,8 @@ static void susfs_lkm_failed(const char *action, const char *path) {
                   strerror(error));
   if (!strcmp(action, "add") && error == ENOSPC)
     susfs_lkm_add_retry_ms = retry;
-  else
+  else if (susfs_lkm_open_failed || error == EIO || error == ENODEV ||
+           error == ENXIO || error == EPIPE || error == EROFS)
     susfs_lkm_io_retry_ms = retry;
 }
 
@@ -435,6 +437,7 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
   int vpn_i;
   bool active = susfs_mode_is_susfs_active(&file_hiding_mode);
   bool lkm;
+  bool guard_without_node;
   unsigned long long now;
   const char *tool = NULL;
   bool use_ksud = false, tool_resolved = false, skip_cli = false;
@@ -442,6 +445,8 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
 
   susfs_ensure_cache_init();
   lkm = susfs_lkm_available();
+  guard_without_node = !lkm && !susfs_lkm_seen &&
+                       access("/sys/module/susfs_guard_lkm", F_OK) == 0;
   now = daemon_get_time_ms();
   susfs_cache_begin_sync(&susfs_cache);
   if (active) {
@@ -487,7 +492,8 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
       continue;
     existing = susfs_cache_find_active(&susfs_cache, path);
     if (existing && existing->lkm == lkm && existing->dev == st.st_dev &&
-        existing->ino == st.st_ino)
+        existing->ino == st.st_ino &&
+        (!existing->loop_pending || now < susfs_loop_retry_ms))
       continue;
     if (skip_cli)
       continue;
@@ -536,6 +542,8 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
           has_loop = ksud_caps.has_loop;
         }
         tool_resolved = true;
+        if (guard_without_node)
+          has_loop = false;
         if (!tool) {
           if (!probe_failed)
             susfs_log_error("no SUSFS tool with path hiding support");
@@ -547,11 +555,13 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
       if (has_loop) {
         char boot[80];
         int reserved = -1;
-        if (now < susfs_loop_retry_ms)
-          continue;
-        if (susfs_read_boot_id(boot, sizeof(boot)) == 0)
+        if (now < susfs_loop_retry_ms) {
+          loop_pending = true;
+          if (!has_plain_add)
+            continue;
+        } else if (susfs_read_boot_id(boot, sizeof(boot)) == 0)
           reserved = susfs_history_reserve(SUSFS_LOOP_JOURNAL, boot, path);
-        if (reserved < 0) {
+        if (reserved < 0 && !loop_pending) {
           susfs_log_error("cannot reserve SUSFS loop history for %s: %s", path,
                           strerror(errno));
           susfs_loop_retry_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
@@ -563,7 +573,8 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
           if (res.status != SUSFS_EXEC_OK) {
             /* A child may have registered the rule before failing. Only a
              * failed fork guarantees the kernel was never called. */
-            if (res.status == SUSFS_EXEC_FORK_FAILED)
+            if (res.status == SUSFS_EXEC_FORK_FAILED ||
+                res.status == SUSFS_EXEC_EXEC_FAILED)
               (void)susfs_history_cancel(SUSFS_LOOP_JOURNAL, boot, path);
             if (susfs_exec_triggers_shared_cooldown(&res)) {
               susfs_cooldown_until_ms = daemon_get_time_ms() + SUSFS_RETRY_LOG_MS;
@@ -585,9 +596,9 @@ static void susfs_sync_interfaces(const struct vpnhide_vpn_ifindexes *vpns) {
         continue;
       }
       susfs_cache_upsert_active(&susfs_cache, path, 0, 0);
-      susfs_cache_find_active(&susfs_cache, path)->lkm = false;
-      if (loop_pending)
-        continue;
+      existing = susfs_cache_find_active(&susfs_cache, path);
+      existing->lkm = false;
+      existing->loop_pending = loop_pending;
     }
     susfs_cooldown_until_ms = 0;
     if (susfs_stat_path(path, &post_st) == 0 && post_st.st_dev == st.st_dev &&

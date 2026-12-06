@@ -8,11 +8,14 @@
 
 static ino_t test_inode = 10;
 static int loops, adds, loop_only;
+static int guard_loaded;
 static enum susfs_exec_status loop_status;
 static unsigned long long clock_ms = 100000;
 
 static int mock_access(const char *path, int mode) {
   (void)mode;
+  if (!strcmp(path, "/sys/module/susfs_guard_lkm"))
+    return guard_loaded ? 0 : -1;
   if (!strcmp(path, "/data/adb/ksu/bin/ksu_susfs"))
     return loop_only ? -1 : 0;
   if (!strcmp(path, "/data/adb/ksu/bin/ksud"))
@@ -27,7 +30,8 @@ static int mock_stat(const char *path, struct stat *st) {
     st->st_ino = 5;
     return 0;
   }
-  if (!strcmp(path, "/sys/class/net/test0")) {
+  if (!strcmp(path, "/sys/class/net/test0") ||
+      !strcmp(path, "/sys/class/net/test1")) {
     st->st_dev = 1;
     st->st_ino = test_inode;
     return 0;
@@ -138,19 +142,50 @@ int main(void) {
   susfs_sync_interfaces(&vpns);
   assert(loops == 6 && adds == 4);
 
+  write_boot("boot-exec-failure");
+  loop_status = SUSFS_EXEC_EXEC_FAILED;
+  susfs_cache_ready = false;
+  susfs_sync_interfaces(&vpns);
+  assert(loops == 7);
+  loop_status = SUSFS_EXEC_OK;
+  susfs_cooldown_until_ms = 0;
+  susfs_cache_ready = false;
+  susfs_sync_interfaces(&vpns);
+  assert(loops == 8);
+
   /* A temporary journal/boot-ID error must not suppress a later loop. */
   loop_only = 0;
   susfs_tool = NULL;
   susfs_cache_ready = false;
   assert(!unlink(SUSFS_BOOT_ID_FILE));
   susfs_sync_interfaces(&vpns);
-  assert(loops == 6 && adds == 5);
+  assert(loops == 8 && adds == 5);
   write_boot("boot-f");
   susfs_sync_interfaces(&vpns);
-  assert(loops == 6 && adds == 5);
+  assert(loops == 8 && adds == 5);
   clock_ms += 60001;
   susfs_sync_interfaces(&vpns);
-  assert(loops == 7 && adds == 6);
+  assert(loops == 9 && adds == 6);
+
+  /* A failed journal must not starve ordinary adds for later paths. */
+  susfs_cache_ready = false;
+  susfs_loop_retry_ms = 0;
+  assert(!unlink(SUSFS_BOOT_ID_FILE));
+  vpns.count = 2;
+  strcpy(vpns.vpns[1].name, "test1");
+  susfs_sync_interfaces(&vpns);
+  assert(loops == 9 && adds == 8);
+  write_boot("boot-g");
+  clock_ms += 60001;
+  susfs_sync_interfaces(&vpns);
+  assert(loops == 11 && adds == 10);
+
+  /* Guard with its proc interface disabled uses plain add, never loop. */
+  guard_loaded = 1;
+  susfs_cache_ready = false;
+  susfs_lkm_seen = false;
+  susfs_sync_interfaces(&vpns);
+  assert(loops == 11 && adds == 12);
 
   assert(!unlink(SUSFS_LOOP_JOURNAL));
   assert(!unlink(SUSFS_BOOT_ID_FILE));

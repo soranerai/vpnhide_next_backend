@@ -16,6 +16,7 @@ struct susfs_active_entry {
   uint64_t seen_gen;
   bool valid;
   bool lkm;
+  bool loop_pending;
 };
 
 struct susfs_cache {
