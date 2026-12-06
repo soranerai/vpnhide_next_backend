@@ -3,7 +3,7 @@
 
 #include <linux/types.h>
 
-#define VPNHIDE_VERSION_CODE 30100
+#define VPNHIDE_VERSION_CODE 30101
 
 
 #define VPNHIDE_LEGACY_TARGET_UIDS 512
